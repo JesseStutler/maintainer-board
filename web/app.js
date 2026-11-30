@@ -13,6 +13,8 @@ import {
   setFilter,
   toggleGlobalCompact,
   cards,
+  cardById,
+  cardPrimaryRepo,
   unreadCount,
   otherReposUnreadCount,
   boardRepoSummary,
@@ -25,6 +27,7 @@ import {
   matchesFilters,
   isNativeRuntime,
 } from './state.js';
+import { parseRoute, buildRouteUrl, routesEqual } from './route.js';
 import { initBoard, renderBoard } from './board.js';
 import { initDrawer, openDrawer, closeDrawer, isDrawerOpen, updateDrawer, isDrawerExpanded, setDrawerExpanded, toggleDrawerExpanded } from './drawer.js';
 import { openNewTask, openColumns, openImport, openSettings, openAddRepo } from './modals.js';
@@ -39,6 +42,92 @@ let serverReachable = true;
 let notifyEnabled = false;
 let notifyPrimed = false;
 const seenCycles = new Map();
+
+// Browser history and URL synchronization
+
+let pendingRoute = null;
+let historyReady = false;
+let restoringHistory = false;
+let lastCommittedRoute = null;
+
+function currentRoute() {
+  return {
+    repo: state.filters.repo || '',
+    card: state.selectedCardId || '',
+    expanded: Boolean(state.selectedCardId && isDrawerExpanded()),
+  };
+}
+
+function commitHistory(replace = false) {
+  if (!historyReady || restoringHistory) return;
+  const next = currentRoute();
+  if (!replace && routesEqual(next, lastCommittedRoute)) return;
+  const url = buildRouteUrl(next, window.location.search, window.location.pathname);
+  try {
+    if (replace) window.history.replaceState(next, '', url);
+    else window.history.pushState(next, '', url);
+  } catch (err) {
+    // History API calls can fail in restricted browsing contexts.
+  }
+  lastCommittedRoute = next;
+}
+
+function openCardInNewTab(cardId) {
+  const card = cardById(cardId);
+  const repo = state.filters.repo || (card ? cardPrimaryRepo(card) : '');
+  const url = buildRouteUrl({ repo, card: cardId, expanded: true }, '', window.location.pathname);
+  window.open(url, '_blank', 'noopener');
+}
+
+function openRepoInNewTab(repo) {
+  const url = buildRouteUrl({ repo, card: '', expanded: false }, '', window.location.pathname);
+  window.open(url, '_blank', 'noopener');
+}
+
+function applyPendingRoute() {
+  if (!pendingRoute || !state.board) return;
+  const route = pendingRoute;
+  pendingRoute = null;
+  restoringHistory = true;
+  try {
+    if (route.hasRepo) {
+      setFilter('repo', route.repo, { skipPersist: true, silent: true });
+    }
+    if (route.card && cardById(route.card)) {
+      openDrawer(route.card, { expanded: route.expanded, silent: true });
+    }
+  } finally {
+    restoringHistory = false;
+  }
+  historyReady = true;
+  commitHistory(true);
+  emit();
+}
+
+function restoreFromHistory(route) {
+  if (!state.board) {
+    pendingRoute = route;
+    return;
+  }
+  restoringHistory = true;
+  try {
+    closeRepoMenu();
+    while (hasModal()) closeTopModal();
+    const nextRepo = route.repo || '';
+    if ((state.filters.repo || '') !== nextRepo) {
+      setFilter('repo', nextRepo, { skipPersist: true, silent: true });
+    }
+    if (route.card && cardById(route.card)) {
+      openDrawer(route.card, { expanded: route.expanded, silent: true });
+    } else {
+      closeDrawer(true);
+    }
+    lastCommittedRoute = currentRoute();
+  } finally {
+    restoringHistory = false;
+  }
+  emit();
+}
 
 // Board loading
 
@@ -56,6 +145,7 @@ async function refreshBoard() {
       serverReachable = true;
       setBoard(board);
       state.firstLoad = false;
+      applyPendingRoute();
     } catch (err) {
       const wasReachable = serverReachable;
       serverReachable = false;
@@ -278,7 +368,7 @@ function renderRepoMenu() {
   const summary = boardRepoSummary();
   const selected = (state.filters.repo || '').toLowerCase();
 
-  const makeItem = ({ label, sub, count, unread, active, onClick, actionBtn }) => {
+  const makeItem = ({ label, sub, count, unread, active, onClick, onMiddleClick, actionBtn }) => {
     const meta = [];
     if (unread > 0) meta.push(h('span', { class: 'repo-menu-badge is-unread', title: `${plural(unread, 'unread update')}` }, String(unread)));
     meta.push(h('span', { class: 'repo-menu-count mono' }, String(count)));
@@ -290,7 +380,20 @@ function renderRepoMenu() {
         role: 'menuitemradio',
         'aria-checked': String(active),
         tabIndex: 0,
-        onClick,
+        onClick: (e) => {
+          if ((e.ctrlKey || e.metaKey) && onMiddleClick) {
+            e.preventDefault();
+            onMiddleClick();
+            return;
+          }
+          onClick();
+        },
+        onAuxclick: (e) => {
+          if (e.button === 1 && onMiddleClick) {
+            e.preventDefault();
+            onMiddleClick();
+          }
+        },
         onKeydown: (e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
@@ -313,6 +416,10 @@ function renderRepoMenu() {
       active: selected === '',
       onClick: () => {
         setFilter('repo', '');
+        closeRepoMenu();
+      },
+      onMiddleClick: () => {
+        openRepoInNewTab('');
         closeRepoMenu();
       },
     }),
@@ -346,6 +453,10 @@ function renderRepoMenu() {
           actionBtn: editBtn,
           onClick: () => {
             setFilter('repo', item.repo);
+            closeRepoMenu();
+          },
+          onMiddleClick: () => {
+            openRepoInNewTab(item.repo);
             closeRepoMenu();
           },
         }),
@@ -446,7 +557,12 @@ function renderHeader() {
   const updates = $('updates-pill');
   updates.hidden = unread === 0;
   updates.querySelector('.pill-label').textContent = plural(unread, 'update');
-  document.title = unread > 0 ? `(${unread}) Maintainer Board` : 'Maintainer Board';
+  const openCard = state.selectedCardId ? cardById(state.selectedCardId) : null;
+  const titleParts = [];
+  if (openCard && openCard.title) titleParts.push(openCard.title.slice(0, 60));
+  if (selectedRepo) titleParts.push(selectedRepo);
+  titleParts.push('Maintainer Board');
+  document.title = `${unread > 0 ? `(${unread}) ` : ''}${titleParts.join(' - ')}`;
 
   const sync = $('btn-sync');
   const span = sync.querySelector('.icon');
@@ -566,6 +682,7 @@ function render() {
   renderHeader();
   renderBoard();
   updateDrawer();
+  commitHistory(false);
   checkNotifications();
 }
 
@@ -587,12 +704,31 @@ function init() {
   notifyEnabled = storageGet(NOTIFY_KEY, false) && 'Notification' in window && Notification.permission === 'granted';
   renderNotifyButton();
 
+  pendingRoute = parseRoute(window.location.search);
+  if (pendingRoute.hasRepo) {
+    setFilter('repo', pendingRoute.repo, { skipPersist: true, silent: true });
+  }
+  window.addEventListener('popstate', (e) => {
+    const route =
+      e.state && typeof e.state === 'object' && 'repo' in e.state && 'card' in e.state
+        ? { repo: e.state.repo || '', card: e.state.card || '', expanded: Boolean(e.state.expanded), hasRepo: true }
+        : parseRoute(window.location.search);
+    restoreFromHistory(route);
+  });
+
   initBoard({
     onOpenCard: (id) => openDrawer(id),
+    onOpenCardNewTab: (id) => openCardInNewTab(id),
     onAddCard: (columnId) => openNewTask({ columnId, onCreated: (card) => openDrawer(card.id) }),
     onRefresh: scheduleRefresh,
   });
-  initDrawer({ onRefresh: scheduleRefresh });
+  initDrawer({
+    onRefresh: scheduleRefresh,
+    onCardRemoved: () => {
+      commitHistory(true);
+      emit();
+    },
+  });
   subscribe(render);
 
   $('btn-repo-switcher').addEventListener('click', (e) => {

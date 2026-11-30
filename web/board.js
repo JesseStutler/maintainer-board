@@ -36,7 +36,7 @@ import {
   aiSearchActive,
 } from './state.js';
 
-let handlers = { onOpenCard: () => {}, onAddCard: () => {}, onRefresh: () => {} };
+let handlers = { onOpenCard: () => {}, onOpenCardNewTab: () => {}, onAddCard: () => {}, onRefresh: () => {} };
 let drag = null;
 let pendingRender = false;
 let activeMenu = null;
@@ -74,6 +74,20 @@ function openCardMenu(card, pos) {
     h('span', null, pinned ? 'Unpin from top' : 'Pin to top'),
   );
 
+  const openTabBtn = h(
+    'button',
+    {
+      class: 'card-menu-item',
+      type: 'button',
+      onClick: () => {
+        closeCardMenu();
+        handlers.onOpenCardNewTab(card.id);
+      },
+    },
+    icon('external', 13),
+    h('span', null, 'Open in new tab'),
+  );
+
   const targets = columns().map((col) => {
     const current = col.id === card.columnId;
     return h(
@@ -97,6 +111,7 @@ function openCardMenu(card, pos) {
   const menu = h(
     'div',
     { class: 'card-menu', role: 'menu', 'aria-label': `Actions for ${card.title}` },
+    openTabBtn,
     pinBtn,
     h('div', { class: 'card-menu-sep' }),
     h('div', { class: 'card-menu-head' }, 'Move to'),
@@ -366,7 +381,20 @@ function renderCard(card) {
     ),
   );
 
-  el.addEventListener('click', () => handlers.onOpenCard(card.id));
+  el.addEventListener('click', (e) => {
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      handlers.onOpenCardNewTab(card.id);
+      return;
+    }
+    handlers.onOpenCard(card.id);
+  });
+  el.addEventListener('auxclick', (e) => {
+    if (e.button === 1) {
+      e.preventDefault();
+      handlers.onOpenCardNewTab(card.id);
+    }
+  });
   el.addEventListener('contextmenu', (e) => {
     e.preventDefault();
     openCardMenu(card, { x: e.clientX, y: e.clientY });

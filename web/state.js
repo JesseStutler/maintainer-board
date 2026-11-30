@@ -99,11 +99,13 @@ export function setBoard(board) {
   emit();
 }
 
-export function setFilter(key, value) {
+export function setFilter(key, value, options = {}) {
   state.filters[key] = value;
-  const { search, ...persisted } = state.filters;
-  storageSet(FILTER_KEY, persisted);
-  emit();
+  if (!options.skipPersist) {
+    const { search, ...persisted } = state.filters;
+    storageSet(FILTER_KEY, persisted);
+  }
+  if (!options.silent) emit();
 }
 
 export function columns() {

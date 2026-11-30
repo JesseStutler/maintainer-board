@@ -6,6 +6,7 @@ import { h, clear, relTime, fmtDateTime, fmtClock, uuid, autoGrow, plural, stora
 import { icon, brandIcon } from './icons.js';
 import { api, cardPath, sessionPath } from './api.js';
 import { renderMarkdown } from './markdown.js';
+import { buildRouteUrl } from './route.js';
 import { createModelPicker, fillModelSelect, fillEffortSelect, effectiveModel } from './models.js';
 import { toast, toastError, withBusy, confirmDialog, actionDialog, setButtonBusy, spinner, thinkingDots, statusStrip, elapsed, segmented, select } from './ui.js';
 import {
@@ -75,9 +76,11 @@ const ACTIVITY_ICONS = {
 
 let ctx = null;
 let onRefresh = () => {};
+let onCardRemoved = () => {};
 
 export function initDrawer(options) {
   onRefresh = options.onRefresh || onRefresh;
+  onCardRemoved = options.onCardRemoved || onCardRemoved;
   applyWidth(storageGet(WIDTH_KEY, null));
 }
 
@@ -93,7 +96,7 @@ export function isDrawerExpanded() {
  * Switches between the side drawer and the full-width workspace. The same
  * elements are kept, so drafts, scroll position and open editors survive.
  */
-export function setDrawerExpanded(expanded) {
+export function setDrawerExpanded(expanded, options = {}) {
   if (!ctx || ctx.expanded === expanded) return;
   const atEnd = ctx.chat ? nearBottom() : false;
   const anchor = ctx.chat && !atEnd ? chatAnchor() : null;
@@ -111,6 +114,7 @@ export function setDrawerExpanded(expanded) {
   if (atEnd) scrollChatToEnd(false);
   else if (anchor) restoreChatAnchor(anchor);
   if (focused && focused !== document.activeElement && ctx.el.contains(focused)) focused.focus({ preventScroll: true });
+  if (!options.silent) emit();
 }
 
 /** The first conversation item in view and how far it is from the top. */
@@ -172,8 +176,14 @@ async function patchCard(body) {
   return card;
 }
 
-export function openDrawer(cardId) {
-  if (ctx && ctx.cardId === cardId) return;
+export function openDrawer(cardId, options = {}) {
+  const wantExpanded = Boolean(options.expanded);
+  if (ctx && ctx.cardId === cardId) {
+    if (options.expanded !== undefined && ctx.expanded !== wantExpanded) {
+      setDrawerExpanded(wantExpanded, { silent: options.silent });
+    }
+    return;
+  }
   const card = cardById(cardId);
   if (!card) return;
   closeDrawer(true);
@@ -183,7 +193,9 @@ export function openDrawer(cardId) {
   document.body.classList.add('drawer-open');
   autoGrow(ctx.els.title);
   if (card.aoSessionId) startChat(card.aoSessionId);
-  emit();
+  if (wantExpanded) setDrawerExpanded(true, { silent: true });
+  else updateDrawer();
+  if (!options.silent) emit();
 }
 
 export function closeDrawer(silent = false) {
@@ -248,6 +260,23 @@ function build(card) {
   els.close = h('button', { class: 'btn btn-ghost btn-icon btn-sm drawer-close', type: 'button', 'aria-label': 'Close', onClick: () => closeDrawer() }, icon('x', 15));
   els.topSpacer = h('span', { class: 'spacer' });
 
+  const openTabBtn = h(
+    'button',
+    {
+      class: 'btn btn-ghost btn-icon btn-sm',
+      type: 'button',
+      title: 'Open this card in a new browser tab',
+      'aria-label': 'Open card in new tab',
+      onClick: () => {
+        const current = cardById(ctx.cardId);
+        const repo = state.filters.repo || (current ? cardPrimaryRepo(current) : '');
+        const url = buildRouteUrl({ repo, card: ctx.cardId, expanded: true }, '', window.location.pathname);
+        window.open(url, '_blank', 'noopener');
+      },
+    },
+    icon('external', 14),
+  );
+
   const top = h(
     'div',
     { class: 'drawer-top' },
@@ -256,6 +285,7 @@ function build(card) {
     els.topSpacer,
     els.openGitHub,
     h('button', { class: 'btn btn-ghost btn-icon btn-sm btn-danger', type: 'button', title: 'Delete card', 'aria-label': 'Delete card', onClick: deleteCard }, icon('trash', 15)),
+    openTabBtn,
     els.expand,
     els.close,
   );
@@ -703,7 +733,10 @@ async function deleteCard() {
   }
   const choice = await actionDialog({ title: 'Delete card', message, actions, size: sessionId ? 'medium' : 'narrow' });
   if (!choice) return;
-  if (ctx && ctx.cardId === card.id) closeDrawer();
+  if (ctx && ctx.cardId === card.id) {
+    closeDrawer(true);
+    onCardRemoved();
+  }
   const msg =
     choice === 'both'
       ? (native ? `Card and session ${sessionId} deleted.` : `Card and AO session ${sessionId} deleted.`)
@@ -2551,7 +2584,8 @@ export function updateDrawer() {
   if (!ctx) return;
   const card = cardById(ctx.cardId);
   if (!card) {
-    closeDrawer();
+    closeDrawer(true);
+    onCardRemoved();
     toast('The open card no longer exists.', 'info');
     return;
   }
@@ -2560,8 +2594,7 @@ export function updateDrawer() {
     const id = ctx.cardId;
     const wasExpanded = ctx.expanded;
     closeDrawer(true);
-    openDrawer(id);
-    if (wasExpanded) setDrawerExpanded(true);
+    openDrawer(id, { expanded: wasExpanded, silent: true });
     return;
   }
 
