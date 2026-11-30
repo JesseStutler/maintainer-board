@@ -437,6 +437,20 @@ func capitalize(s string) string {
 	return strings.ToUpper(s[:1]) + s[1:]
 }
 
+// isNative reports whether the server is running the built-in native CLI
+// runtime rather than an external AO daemon.
+func (s *Server) isNative() bool {
+	return s.cfg.AOURL == "native" || strings.HasPrefix(s.cfg.AOURL, "native://")
+}
+
+// sessionLabel returns "session" in native mode and "AO session" in AO mode.
+func (s *Server) sessionLabel() string {
+	if s.isNative() {
+		return "session"
+	}
+	return "AO session"
+}
+
 // aoErrorMessages replaces terse daemon messages with actionable ones.
 var aoErrorMessages = map[string]string{
 	"SESSION_OPEN_ELSEWHERE":        "This session is open in another terminal. Close it there (or exit the agent CLI), then resume again.",
@@ -455,8 +469,16 @@ var aoErrorMessages = map[string]string{
 	"SESSION_DELETE_UNSUPPORTED":    "This AO version cannot delete this kind of session.",
 }
 
-// aoErrorResponse maps an AO client error to an HTTP status, an error code
-// and a message, keeping AO's own code so the UI can react to specific
+var nativeErrorMessages = map[string]string{
+	"SESSION_NOT_FOUND":             "This session is no longer available in the runtime.",
+	"NATIVE_SESSION_MISSING":        "The local CLI session history files are missing, so this session cannot be resumed.",
+	"SESSION_IMPORT_RESUME_TIMEOUT": "Timed out while resuming the session. Try again.",
+	"SESSION_NOT_TERMINATED":        "The agent is still shutting down, so the session could not be removed yet. Try again in a moment.",
+	"WORKSPACE_NOT_RELEASED":        "The workspace is still in use, so the session could not be removed yet. Try again in a moment.",
+}
+
+// aoErrorResponse maps a runtime client error to an HTTP status, an error code
+// and a message, keeping the runtime's own code so the UI can react to specific
 // conditions.
 func (s *Server) aoErrorResponse(err error) (status int, code, msg string) {
 	var apiErr *ao.APIError
@@ -470,17 +492,33 @@ func (s *Server) aoErrorResponse(err error) (status int, code, msg string) {
 		if code == "" {
 			code = "AO_ERROR"
 		}
-		msg, ok := aoErrorMessages[apiErr.Code]
+		var ok bool
+		if s.isNative() {
+			msg, ok = nativeErrorMessages[apiErr.Code]
+		}
+		if !ok {
+			msg, ok = aoErrorMessages[apiErr.Code]
+		}
 		if !ok {
 			msg = capitalize(strings.TrimSpace(apiErr.Message))
 			if msg == "" {
-				msg = fmt.Sprintf("AO returned HTTP %d.", apiErr.Status)
+				if s.isNative() {
+					msg = fmt.Sprintf("Runtime returned HTTP %d.", apiErr.Status)
+				} else {
+					msg = fmt.Sprintf("AO returned HTTP %d.", apiErr.Status)
+				}
 			}
 		}
 		return status, code, msg
 	case errors.Is(err, ao.ErrUnavailable):
+		if s.isNative() {
+			return http.StatusServiceUnavailable, "AO_OFFLINE", "The local native agent runtime is not reachable."
+		}
 		return http.StatusServiceUnavailable, "AO_OFFLINE", fmt.Sprintf("The AO daemon is not reachable at %s.", s.cfg.AOURL)
 	case errors.Is(err, context.DeadlineExceeded):
+		if s.isNative() {
+			return http.StatusGatewayTimeout, "AO_TIMEOUT", "The local agent runtime did not answer in time."
+		}
 		return http.StatusGatewayTimeout, "AO_TIMEOUT", "The AO daemon did not answer in time."
 	default:
 		s.log.Error("ao error", "err", err)

@@ -40,6 +40,7 @@ import {
   myReviewInfo,
   isMine,
   currentUser,
+  isNativeRuntime,
 } from './state.js';
 
 // The width key is versioned: widths saved by the first release were
@@ -617,58 +618,99 @@ function failAndResync(err) {
 }
 
 /**
- * Asks how to delete the open card. A card with an AO session offers to
- * delete the session from Agent Orchestrator as well, or to keep it there;
- * the request runs while the dialog shows its progress.
+ * Asks how to delete the open card. A card with a linked session offers to
+ * remove the session from the board runtime as well, or to keep it; the
+ * request runs while the dialog shows its progress.
  */
 async function deleteCard() {
   const card = cardById(ctx.cardId);
   if (!card) return;
   const sessionId = card.aoSessionId;
+  const native = isNativeRuntime();
   const remove = async (withSession) => {
     await api.del(cardPath(card.id, withSession ? '?deleteAoSession=true' : ''));
   };
   const intro = h('p', { class: 'modal-text' }, 'Delete ', h('strong', null, card.title), '? Notes, summary and the timeline of this card are removed.');
   let message = intro;
   let actions = [{ label: 'Delete Card', value: 'card', variant: 'danger', busyLabel: 'Deleting...', autofocus: true, run: () => remove(false) }];
-  // A session AO no longer reports is already gone; there is nothing to choose.
+  // A session the runtime no longer reports is already gone; there is nothing to choose.
   if (sessionId && !(card.sessionMissing && state.board.ao.connected)) {
     const agent = card.session ? harnessLabel(card.session.harness) : 'agent';
     const offline = !state.board.ao.connected;
+    const deleteBothLabel = native ? 'Delete Card & Session' : 'Delete Card & AO Session';
     message = h(
       'div',
       { class: 'delete-choice' },
       intro,
-      h('p', { class: 'modal-text' }, 'This card is linked to the ', agent, ' session ', h('strong', { class: 'mono' }, sessionId), ' in Agent Orchestrator.'),
+      h(
+        'p',
+        { class: 'modal-text' },
+        'This card is linked to the ',
+        agent,
+        ' session ',
+        h('strong', { class: 'mono' }, sessionId),
+        native ? '.' : ' in Agent Orchestrator.',
+      ),
       h(
         'dl',
         { class: 'choice-list' },
-        h('dt', null, 'Delete Card & AO Session'),
-        h('dd', null, 'Also terminates the session and permanently deletes it from Agent Orchestrator, together with its AO conversation history. Git branches and pull requests are kept.'),
+        h('dt', null, deleteBothLabel),
+        h(
+          'dd',
+          null,
+          native
+            ? 'Also stops the agent process and removes this session from Maintainer Board. Your local CLI history, git branches and pull requests are kept.'
+            : 'Also terminates the session and permanently deletes it from Agent Orchestrator, together with its AO conversation history. Git branches and pull requests are kept.',
+        ),
         h('dt', null, 'Delete Card Only'),
-        h('dd', null, 'Removes the card from this board. The session stays in Agent Orchestrator and does not get a new card automatically; you can link or import it again later.'),
+        h(
+          'dd',
+          null,
+          native
+            ? 'Removes the card from this board. The session stays tracked by the runtime and can be linked or imported again later.'
+            : 'Removes the card from this board. The session stays in Agent Orchestrator and does not get a new card automatically; you can link or import it again later.',
+        ),
       ),
     );
     actions = [
       { label: 'Delete Card Only', value: 'card', busyLabel: 'Deleting...', run: () => remove(false) },
       {
-        label: 'Delete Card & AO Session',
+        label: deleteBothLabel,
         value: 'both',
         variant: 'danger',
         busyLabel: 'Deleting...',
         autofocus: !offline,
         disabled: offline,
-        title: offline ? 'AO is offline, so the session cannot be deleted right now' : 'Delete from Maintainer Board and from Agent Orchestrator',
+        title: offline
+          ? (native ? 'Runtime is offline, so the session cannot be removed right now' : 'AO is offline, so the session cannot be deleted right now')
+          : (native ? 'Delete card and remove the session from Maintainer Board' : 'Delete from Maintainer Board and from Agent Orchestrator'),
         run: () => remove(true),
       },
     ];
   } else if (sessionId) {
-    message = h('div', null, intro, h('p', { class: 'modal-text' }, 'Agent Orchestrator no longer reports its session ', h('strong', { class: 'mono' }, sessionId), ', so there is nothing to delete there.'));
+    message = h(
+      'div',
+      null,
+      intro,
+      h(
+        'p',
+        { class: 'modal-text' },
+        native ? 'The runtime no longer reports session ' : 'Agent Orchestrator no longer reports its session ',
+        h('strong', { class: 'mono' }, sessionId),
+        ', so there is nothing else to remove.',
+      ),
+    );
   }
   const choice = await actionDialog({ title: 'Delete card', message, actions, size: sessionId ? 'medium' : 'narrow' });
   if (!choice) return;
   if (ctx && ctx.cardId === card.id) closeDrawer();
-  toast(choice === 'both' ? `Card and AO session ${sessionId} deleted.` : sessionId ? `Card deleted. Session ${sessionId} stays in Agent Orchestrator.` : 'Card deleted.', 'success');
+  const msg =
+    choice === 'both'
+      ? (native ? `Card and session ${sessionId} deleted.` : `Card and AO session ${sessionId} deleted.`)
+      : sessionId
+        ? (native ? `Card deleted. Session ${sessionId} stays available to re-link.` : `Card deleted. Session ${sessionId} stays in Agent Orchestrator.`)
+        : 'Card deleted.';
+  toast(msg, 'success');
   onRefresh();
 }
 
@@ -1376,9 +1418,20 @@ function renderAgentStart(card) {
   const ao = state.board.ao;
   const head = h('div', { class: 'section-head' }, h('h3', { class: 'section-title' }, 'Agent Session'));
   if (!ao.connected) {
+    const native = isNativeRuntime();
     els.agentStart.replaceChildren(
       head,
-      h('div', { class: 'alert alert-danger' }, icon('x-circle', 15), h('div', { class: 'alert-body' }, h('div', { class: 'alert-title' }, 'AO is offline'), h('div', { class: 'alert-detail' }, ao.error || 'Agent sessions can be started once the AO daemon is reachable.'))),
+      h(
+        'div',
+        { class: 'alert alert-danger' },
+        icon('x-circle', 15),
+        h(
+          'div',
+          { class: 'alert-body' },
+          h('div', { class: 'alert-title' }, native ? 'Agent runtime is offline' : 'AO is offline'),
+          h('div', { class: 'alert-detail' }, ao.error || (native ? 'Agent sessions can be started once the local runtime is reachable.' : 'Agent sessions can be started once the AO daemon is reachable.')),
+        ),
+      ),
     );
     return;
   }
@@ -1460,7 +1513,7 @@ function renderAgentStart(card) {
     const pick = select(
       free.map((s) => [s.id, `${s.id}  ${harnessLabel(s.harness)}  ${s.displayName || (s.kind === 'orchestrator' ? 'Orchestrator' : '')}`.trim()]),
       free[0].id,
-      { 'aria-label': 'Existing AO session' },
+      { 'aria-label': isNativeRuntime() ? 'Existing session' : 'Existing AO session' },
     );
     pick.style.flex = '1';
     linkRow.append(
@@ -1570,24 +1623,35 @@ function renderSessionBar(card) {
       h('span', null, `${collapsed ? 'Show' : 'Hide'} ${what}`),
     ),
   );
+  const native = isNativeRuntime();
   if (session && !session.isTerminated) {
     nodes.push(
       h(
         'button',
-        { class: 'btn btn-ghost btn-icon btn-sm btn-danger', type: 'button', title: 'Terminate: stop the agent process; the session and its history stay in Agent Orchestrator', 'aria-label': 'Terminate session', onClick: terminateSession },
+        {
+          class: 'btn btn-ghost btn-icon btn-sm btn-danger',
+          type: 'button',
+          title: native
+            ? 'Terminate: stop the agent process; conversation history stays readable'
+            : 'Terminate: stop the agent process; the session and its history stay in Agent Orchestrator',
+          'aria-label': 'Terminate session',
+          onClick: terminateSession,
+        },
         icon('power', 14),
       ),
     );
   }
   // Two different things, named apart: Unlink only detaches, Delete removes
-  // the session from Agent Orchestrator.
+  // the session from the runtime.
   nodes.push(
     h(
       'button',
       {
         class: 'btn btn-ghost btn-sm btn-collapsible session-unlink',
         type: 'button',
-        title: 'Unlink from card: detaches the session from this card only; keeps the session in Agent Orchestrator',
+        title: native
+          ? 'Unlink from card: detaches the session from this card only; keeps the session available'
+          : 'Unlink from card: detaches the session from this card only; keeps the session in Agent Orchestrator',
         'aria-label': 'Unlink from card',
         onClick: unlinkSession,
       },
@@ -1599,8 +1663,10 @@ function renderSessionBar(card) {
       {
         class: 'btn btn-ghost btn-sm btn-danger btn-collapsible session-delete',
         type: 'button',
-        title: 'Delete AO Session: permanently removes the session from Agent Orchestrator and detaches it from this card; the card stays',
-        'aria-label': 'Delete AO Session',
+        title: native
+          ? 'Delete Session: stops the agent and removes this session from Maintainer Board; local CLI history and the card stay'
+          : 'Delete AO Session: permanently removes the session from Agent Orchestrator and detaches it from this card; the card stays',
+        'aria-label': native ? 'Delete Session' : 'Delete AO Session',
         onClick: deleteSession,
       },
       icon('trash', 14),
@@ -1622,18 +1688,33 @@ function alertBox(kind, iconName, title, detail, actions) {
 function renderSessionAlerts(card) {
   const { els } = ctx;
   const session = card.session;
+  const native = isNativeRuntime();
   const nodes = [];
   const unlink = h(
     'button',
-    { class: 'btn btn-sm', type: 'button', title: 'Detaches the session from this card only; keeps the session in Agent Orchestrator', onClick: unlinkSession },
+    {
+      class: 'btn btn-sm',
+      type: 'button',
+      title: native
+        ? 'Detaches the session from this card only; keeps the session available'
+        : 'Detaches the session from this card only; keeps the session in Agent Orchestrator',
+      onClick: unlinkSession,
+    },
     icon('unlink', 13),
     h('span', null, 'Unlink from Card'),
   );
   const remove = h(
     'button',
-    { class: 'btn btn-sm btn-danger', type: 'button', title: 'Permanently removes the session from Agent Orchestrator and detaches it from this card', onClick: deleteSession },
+    {
+      class: 'btn btn-sm btn-danger',
+      type: 'button',
+      title: native
+        ? 'Stops the agent and removes this session from Maintainer Board; detaches it from this card'
+        : 'Permanently removes the session from Agent Orchestrator and detaches it from this card',
+      onClick: deleteSession,
+    },
     icon('trash', 13),
-    h('span', null, 'Delete AO Session'),
+    h('span', null, native ? 'Delete Session' : 'Delete AO Session'),
   );
 
   if (!session) {
@@ -1642,21 +1723,41 @@ function renderSessionAlerts(card) {
       alertBox(
         'danger',
         'x-circle',
-        offline ? 'AO is offline' : `AO does not report session ${card.aoSessionId}`,
-        offline ? 'The conversation is unavailable until the AO daemon is reachable again.' : 'The session may have been deleted in AO. Unlink it to start or link another session.',
+        offline
+          ? (native ? 'Agent runtime is offline' : 'AO is offline')
+          : (native ? `Session ${card.aoSessionId} was not found` : `AO does not report session ${card.aoSessionId}`),
+        offline
+          ? (native ? 'The conversation is unavailable until the local runtime is reachable again.' : 'The conversation is unavailable until the AO daemon is reachable again.')
+          : (native ? 'This session is no longer tracked by the runtime. Unlink it to start or link another session.' : 'The session may have been deleted in AO. Unlink it to start or link another session.'),
         offline ? [] : [unlink],
       ),
     );
   } else if (session.isTerminated) {
     nodes.push(
-      alertBox('info', 'info', 'This session was terminated', 'The history stays readable. Unlink it to start a new agent session from this card, or delete it from Agent Orchestrator as well.', [unlink, remove]),
+      alertBox(
+        'info',
+        'info',
+        'This session was terminated',
+        native
+          ? 'The history stays readable. Unlink it to start a new agent session from this card, or delete it from the board.'
+          : 'The history stays readable. Unlink it to start a new agent session from this card, or delete it from Agent Orchestrator as well.',
+        [unlink, remove],
+      ),
     );
   } else if (session.needsResume) {
     const resume = h('button', { class: 'btn btn-sm btn-primary', type: 'button', dataset: { action: 'resume' }, onClick: resumeSession }, icon('play', 13), h('span', null, 'Resume Session'));
     if (ctx.resuming) {
-      // AO starts the agent and replays the session; that takes a while.
+      // Starting the agent and restoring the conversation takes a moment.
       setButtonBusy(resume, 'Resuming session...');
-      const box = alertBox('info', 'info', 'Waking up agent session...', 'AO is starting the agent and restoring the conversation. This can take a little while.', [resume, elapsed(ctx.resuming.since, 0)]);
+      const box = alertBox(
+        'info',
+        'info',
+        'Waking up agent session...',
+        native
+          ? 'Starting the native agent and restoring the conversation. This can take a little while.'
+          : 'AO is starting the agent and restoring the conversation. This can take a little while.',
+        [resume, elapsed(ctx.resuming.since, 0)],
+      );
       box.classList.add('is-working');
       box.replaceChild(spinner(15), box.firstChild);
       box.appendChild(h('span', { class: 'progress-strip', 'aria-hidden': 'true' }));
@@ -1668,7 +1769,14 @@ function renderSessionAlerts(card) {
     }
   } else if (session.activity && (session.activity.state === 'waiting_input' || session.activity.state === 'blocked')) {
     nodes.push(
-      alertBox('warning', 'alert', 'The agent is waiting for input', 'Answer a question by sending a message below. Tool approval prompts require AO desktop unless you switch Permissions to YOLO below.'),
+      alertBox(
+        'warning',
+        'alert',
+        'The agent is waiting for input',
+        native
+          ? 'Answer a question by sending a message below. Switch Permissions to YOLO below to skip interactive tool approvals.'
+          : 'Answer a question by sending a message below. Tool approval prompts require AO desktop unless you switch Permissions to YOLO below.',
+      ),
     );
   }
 
@@ -1726,9 +1834,12 @@ async function resumeSession() {
 
 async function terminateSession() {
   const sessionId = ctx.sessionId;
+  const native = isNativeRuntime();
   const done = await actionDialog({
     title: 'Terminate session',
-    message: `Terminate AO session ${sessionId}? The agent process is stopped. The session and its conversation history stay in Agent Orchestrator and remain readable here.`,
+    message: native
+      ? `Terminate session ${sessionId}? The agent process is stopped. Conversation history stays readable here and on disk.`
+      : `Terminate AO session ${sessionId}? The agent process is stopped. The session and its conversation history stay in Agent Orchestrator and remain readable here.`,
     actions: [{ label: 'Terminate', value: 'terminate', variant: 'danger', busyLabel: 'Terminating...', autofocus: true, run: () => api.post(sessionPath(sessionId, '/kill')) }],
   });
   if (!done) return;
@@ -1740,16 +1851,19 @@ async function terminateSession() {
 async function unlinkSession() {
   const sessionId = ctx.sessionId;
   const cardId = ctx.cardId;
+  const native = isNativeRuntime();
   const message = h(
     'div',
     null,
-    h('p', { class: 'modal-text' }, 'Detach AO session ', h('strong', { class: 'mono' }, sessionId), ' from this card?'),
+    h('p', { class: 'modal-text' }, native ? 'Detach session ' : 'Detach AO session ', h('strong', { class: 'mono' }, sessionId), ' from this card?'),
     h(
       'p',
       { class: 'modal-text' },
-      'This only removes the link. The session keeps running in Agent Orchestrator with its full history, and it does not get a new card automatically; link or import it again whenever you want it back on the board.',
+      native
+        ? 'This only removes the link. The session and its full conversation history stay intact; you can link or import it again whenever you want it back on the board.'
+        : 'This only removes the link. The session keeps running in Agent Orchestrator with its full history, and it does not get a new card automatically; link or import it again whenever you want it back on the board.',
     ),
-    h('p', { class: 'modal-text hint' }, 'To remove the session itself, use Delete AO Session instead.'),
+    h('p', { class: 'modal-text hint' }, native ? 'To remove the session from Maintainer Board, use Delete Session instead.' : 'To remove the session itself, use Delete AO Session instead.'),
   );
   let card = null;
   const done = await actionDialog({
@@ -1769,38 +1883,47 @@ async function unlinkSession() {
     ],
   });
   if (!done) return;
-  toast(`Session ${sessionId} unlinked. It stays in Agent Orchestrator.`, 'success');
+  toast(native ? `Session ${sessionId} unlinked.` : `Session ${sessionId} unlinked. It stays in Agent Orchestrator.`, 'success');
   applyCard(card);
 }
 
 /**
- * Deletes the session from Agent Orchestrator for good and detaches it from
- * the card. The card stays on the board.
+ * Deletes the session from the runtime and detaches it from the card.
+ * The card stays on the board.
  */
 async function deleteSession() {
   const sessionId = ctx.sessionId;
   const cardId = ctx.cardId;
+  const native = isNativeRuntime();
   const current = cardById(cardId);
   const running = current && current.session && !current.session.isTerminated && !current.session.needsResume;
   const message = h(
     'div',
     null,
-    h('p', { class: 'modal-text' }, 'Permanently delete AO session ', h('strong', { class: 'mono' }, sessionId), ' from Agent Orchestrator?'),
     h(
       'p',
       { class: 'modal-text' },
-      running ? 'The running agent is terminated first. ' : '',
-      'The session disappears from Agent Orchestrator and its desktop app, together with its AO conversation history. This cannot be undone. Git branches and pull requests are kept.',
+      native ? 'Remove session ' : 'Permanently delete AO session ',
+      h('strong', { class: 'mono' }, sessionId),
+      native ? ' from Maintainer Board?' : ' from Agent Orchestrator?',
+    ),
+    h(
+      'p',
+      { class: 'modal-text' },
+      running ? 'The running agent is stopped first. ' : '',
+      native
+        ? 'This removes the session from Maintainer Board and detaches it from this card. Your local CLI history, git branches and pull requests are kept.'
+        : 'The session disappears from Agent Orchestrator and its desktop app, together with its AO conversation history. This cannot be undone. Git branches and pull requests are kept.',
     ),
     h('p', { class: 'modal-text hint' }, 'The card stays on the board with its notes, summary and GitHub link. To keep the session and only detach it, use Unlink instead.'),
   );
   let card = null;
   const done = await actionDialog({
-    title: 'Delete AO session',
+    title: native ? 'Delete session' : 'Delete AO session',
     message,
     actions: [
       {
-        label: 'Delete AO Session',
+        label: native ? 'Delete Session' : 'Delete AO Session',
         value: 'delete',
         variant: 'danger',
         busyLabel: 'Deleting...',
@@ -1811,7 +1934,7 @@ async function deleteSession() {
     ],
   });
   if (!done) return;
-  toast(`AO session ${sessionId} deleted from Agent Orchestrator.`, 'success');
+  toast(native ? `Session ${sessionId} removed from Maintainer Board.` : `AO session ${sessionId} deleted from Agent Orchestrator.`, 'success');
   applyCard(card);
   onRefresh();
 }
@@ -1893,7 +2016,10 @@ async function changeSessionSettings(change) {
   } catch (err) {
     if (ctx !== active) return;
     const what = 'approvalMode' in change && !('model' in change) ? 'permissions' : 'model';
-    toast(err.code === 'SESSION_NOT_FOUND' ? `AO no longer has this session, so its ${what} cannot be changed.` : `The ${what} was not changed: ${err.message}`, 'error');
+    const missingMsg = isNativeRuntime()
+      ? `This session is no longer available, so its ${what} cannot be changed.`
+      : `AO no longer has this session, so its ${what} cannot be changed.`;
+    toast(err.code === 'SESSION_NOT_FOUND' ? missingMsg : `The ${what} was not changed: ${err.message}`, 'error');
   }
   if (ctx === active) renderSessionModels();
 }
@@ -1922,7 +2048,10 @@ function updateComposer() {
   }
   els.send.disabled = !sendable || ctx.sending || els.composerInput.value.trim() === '';
   els.stop.hidden = !isSessionActive(card);
-  els.composerHint.textContent = isSessionActive(card) ? `${harness} is working. New messages are queued by AO.` : 'Enter to send, Ctrl+Enter for newline';
+  const workingHint = isNativeRuntime()
+    ? `${harness} is working. New messages are queued.`
+    : `${harness} is working. New messages are queued by AO.`;
+  els.composerHint.textContent = isSessionActive(card) ? workingHint : 'Enter to send, Ctrl+Enter for newline';
 }
 
 // Chat

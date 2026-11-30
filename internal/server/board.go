@@ -881,7 +881,7 @@ func (s *Server) handleCreateCard(w http.ResponseWriter, r *http.Request) {
 	}
 	events := []db.EventInput{{Kind: db.EventCreated, Message: "Card created in " + cols.title(columnID)}}
 	if req.AOSessionID != "" {
-		events = append(events, db.EventInput{Kind: db.EventSession, Message: "Linked AO session " + req.AOSessionID})
+		events = append(events, db.EventInput{Kind: db.EventSession, Message: "Linked " + s.sessionLabel() + " " + req.AOSessionID})
 	}
 	if len(refs) > 0 {
 		for _, ref := range refs {
@@ -1020,10 +1020,10 @@ func (s *Server) handlePatchCard(w http.ResponseWriter, r *http.Request) {
 		if req.AOSessionID != nil && *req.AOSessionID != c.AOSessionID {
 			oldSession, newSession = c.AOSessionID, *req.AOSessionID
 			if oldSession != "" {
-				m.Event(db.EventSession, "Unlinked AO session "+oldSession)
+				m.Event(db.EventSession, "Unlinked "+s.sessionLabel()+" "+oldSession)
 			}
 			if newSession != "" {
-				m.Event(db.EventSession, "Linked AO session "+newSession)
+				m.Event(db.EventSession, "Linked "+s.sessionLabel()+" "+newSession)
 			}
 			c.AOSessionID = newSession
 			c.AOTitle = ""
@@ -1102,13 +1102,17 @@ func (s *Server) deleteAOSession(ctx context.Context, sessionID string) error {
 	return nil
 }
 
-// writeSessionDeleteError reports that AO did not delete a session, with
-// AO's reason, and says that the board was left as it was.
+// writeSessionDeleteError reports that the runtime did not delete a session,
+// with its reason, and says that the board was left as it was.
 func (s *Server) writeSessionDeleteError(w http.ResponseWriter, sessionID string, err error) {
 	s.log.Warn("ao session delete failed", "session", sessionID, "err", err)
 	status, code, msg := s.aoErrorResponse(err)
 	msg = strings.TrimRight(msg, ". ") + "."
-	writeError(w, status, code, fmt.Sprintf("AO did not delete session %s: %s Nothing was removed from the board.", sessionID, msg))
+	prefix := fmt.Sprintf("AO did not delete session %s", sessionID)
+	if s.isNative() {
+		prefix = fmt.Sprintf("Could not remove session %s", sessionID)
+	}
+	writeError(w, status, code, fmt.Sprintf("%s: %s Nothing was removed from the board.", prefix, msg))
 }
 
 func queryBool(r *http.Request, name string) bool {
@@ -1185,7 +1189,11 @@ func (s *Server) handleDeleteCardSession(w http.ResponseWriter, r *http.Request)
 			return nil
 		}
 		c.AOSessionID, c.AOTitle = "", ""
-		m.Event(db.EventSession, "Deleted AO session "+sessionID+" from Agent Orchestrator")
+		if s.isNative() {
+			m.Event(db.EventSession, "Removed session "+sessionID)
+		} else {
+			m.Event(db.EventSession, "Deleted AO session "+sessionID+" from Agent Orchestrator")
+		}
 		return nil
 	})
 	if err != nil {
@@ -1209,7 +1217,7 @@ func (s *Server) handleUnlinkSession(w http.ResponseWriter, r *http.Request) {
 			return nil
 		}
 		c.AOSessionID, c.AOTitle = "", ""
-		m.Event(db.EventSession, "Unlinked AO session "+sessionID)
+		m.Event(db.EventSession, "Unlinked "+s.sessionLabel()+" "+sessionID)
 		return nil
 	})
 	if err != nil {

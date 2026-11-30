@@ -308,7 +308,7 @@ func (s *Server) createSessionCard(ctx context.Context, sess ao.Session) (*db.Ca
 	}
 	events := []db.EventInput{{
 		Kind:    db.EventCreated,
-		Message: fmt.Sprintf("Card created from AO session %s (%s)", sess.ID, harnessLabel(sess.Harness)),
+		Message: fmt.Sprintf("Card created from %s %s (%s)", s.sessionLabel(), sess.ID, harnessLabel(sess.Harness)),
 	}}
 	// Link pull requests AO already attached to the session, plus any PR or
 	// issue references mentioned in its title such as "#6081 #6196".
@@ -667,7 +667,7 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 	}
 	if card, err := s.store.CardBySession(r.Context(), id); err == nil && card != nil {
-		_ = s.store.AddEvent(r.Context(), card.ID, db.EventSession, "Resumed AO session "+id)
+		_ = s.store.AddEvent(r.Context(), card.ID, db.EventSession, "Resumed "+s.sessionLabel()+" "+id)
 	}
 	s.requestAOSync()
 	s.hub.Publish()
@@ -683,7 +683,7 @@ func (s *Server) handleKill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if card, err := s.store.CardBySession(r.Context(), id); err == nil && card != nil {
-		_ = s.store.AddEvent(r.Context(), card.ID, db.EventSession, "Terminated AO session "+id)
+		_ = s.store.AddEvent(r.Context(), card.ID, db.EventSession, "Terminated "+s.sessionLabel()+" "+id)
 	}
 	s.requestAOSync()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

@@ -23,12 +23,18 @@ export const ROLES = [
 export const COLOR_PRESETS = ['#6e7681', '#3b82f6', '#a855f7', '#f59e0b', '#10b981', '#52525b', '#ef4444', '#ec4899', '#14b8a6'];
 
 export const APPROVAL_MODES = [
-  ['', 'AO default'],
+  ['', 'Agent default'],
   ['default', 'Ask before risky tools'],
   ['accept-edits', 'Accept edits'],
   ['auto', 'Auto'],
   ['bypass-permissions', 'Bypass permissions (YOLO)'],
 ];
+
+/** Reports whether the server is running the built-in native CLI runtime. */
+export function isNativeRuntime() {
+  const url = state.board && state.board.ao ? String(state.board.ao.url || '') : '';
+  return url === 'native' || url.startsWith('native://');
+}
 
 export function approvalModeLabel(mode) {
   const hit = APPROVAL_MODES.find(([value]) => value === (mode || ''));

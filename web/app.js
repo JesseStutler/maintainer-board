@@ -23,6 +23,7 @@ import {
   searchKey,
   harnessLabel,
   matchesFilters,
+  isNativeRuntime,
 } from './state.js';
 import { initBoard, renderBoard } from './board.js';
 import { initDrawer, openDrawer, closeDrawer, isDrawerOpen, updateDrawer, isDrawerExpanded, setDrawerExpanded, toggleDrawerExpanded } from './drawer.js';
@@ -397,21 +398,24 @@ function renderHeader() {
     aoPill.title = 'The Maintainer Board server is not reachable.';
   } else if (!board) {
     aoPill.className = 'pill pill-muted';
-    label.textContent = 'AO Connecting';
+    label.textContent = 'Connecting';
   } else if (board.ao.connected) {
-    const isNative = board.ao.url === 'native' || String(board.ao.url || '').startsWith('native://');
+    const isNative = isNativeRuntime();
     aoPill.className = 'pill pill-success';
     label.textContent = isNative ? 'Native Ready' : 'AO Connected';
     aoPill.title = isNative
       ? `Native Codex & Copilot runtime. Last sync ${relTime(board.ao.lastSyncAt) || 'pending'}.`
       : `AO daemon at ${board.ao.url}. Last sync ${relTime(board.ao.lastSyncAt) || 'pending'}.`;
   } else {
-    const isNative = board.ao.url === 'native' || String(board.ao.url || '').startsWith('native://');
+    const isNative = isNativeRuntime();
     aoPill.className = 'pill pill-danger';
     label.textContent = isNative ? 'Runtime Offline' : 'AO Offline';
     aoPill.title = board.ao.error || (isNative ? 'The local native runtime is not reachable.' : `The AO daemon at ${board.ao.url} is not reachable.`);
   }
   if (!board) return;
+
+  const orchBtn = $('toggle-orchestrator');
+  if (orchBtn) orchBtn.hidden = isNativeRuntime();
 
   const selectedRepo = state.filters.repo || '';
   const repoBtn = $('btn-repo-switcher');

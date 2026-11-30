@@ -299,6 +299,9 @@ func (s *Server) handleCardSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.ApprovalMode != nil {
 		mode := "AO default"
+		if s.isNative() {
+			mode = "agent default"
+		}
 		if selected.ApprovalMode != "" {
 			mode = selected.ApprovalMode
 		}

@@ -22,6 +22,7 @@ import {
   activeRepo,
   configuredRepos,
   workspaceForRepo,
+  isNativeRuntime,
 } from './state.js';
 import { createModelPicker } from './models.js';
 
@@ -80,7 +81,8 @@ export function openNewTask({ columnId, onCreated } = {}) {
   ];
   const approval = select(approvalOptions, '');
   const approvalField = field('Permissions', approval, { hint: 'Tool approval mode for this session. Configure the board default in Settings.' });
-  const existingField = field('Existing AO session', existing, { full: true, hint: 'Only sessions that are not linked to a card are listed.' });
+  const native = isNativeRuntime();
+  const existingField = field(native ? 'Existing session' : 'Existing AO session', existing, { full: true, hint: 'Only sessions that are not linked to a card are listed.' });
   const agentHint = h('span', { class: 'hint' });
 
   const syncAgent = (value) => {
@@ -92,8 +94,8 @@ export function openNewTask({ columnId, onCreated } = {}) {
     approvalField.hidden = !spawning;
     if (spawning && board.ao.connected) picker.load(value);
     existingField.hidden = value !== 'existing';
-    if (!board.ao.connected && value !== 'none') agentHint.textContent = 'AO is offline; the session cannot be started right now.';
-    else if (spawning) agentHint.textContent = `Starts a new ${harnessLabel(value)} worker session in AO, named after the task.`;
+    if (!board.ao.connected && value !== 'none') agentHint.textContent = native ? 'Agent runtime is offline; the session cannot be started right now.' : 'AO is offline; the session cannot be started right now.';
+    else if (spawning) agentHint.textContent = native ? `Starts a new native ${harnessLabel(value)} CLI session, named after the task.` : `Starts a new ${harnessLabel(value)} worker session in AO, named after the task.`;
     else agentHint.textContent = '';
   };
   const agent = segmented(
@@ -166,7 +168,7 @@ export function openNewTask({ columnId, onCreated } = {}) {
       payload.agent = { harness: agent.value, prompt: prompt.value, projectId: project ? project.value : preferredProject, approvalMode: approval.value, ...picker.value() };
     } else if (agent.value === 'existing') {
       if (!existing.value) {
-        error.textContent = 'There is no unlinked AO session to attach. Choose another agent option.';
+        error.textContent = native ? 'There is no unlinked session to attach. Choose another agent option.' : 'There is no unlinked AO session to attach. Choose another agent option.';
         error.hidden = false;
         return;
       }
@@ -523,7 +525,10 @@ export function openImport({ onImported, onOpenCard } = {}) {
       });
       chips.push(chip);
     }
-    if (c.sessionId) chips.push(h('span', { class: 'id-chip is-ao mono', title: `Imported into Agent Orchestrator as ${c.sessionId}` }, c.sessionId));
+    if (c.sessionId) {
+      const tip = isNativeRuntime() ? `Imported session ${c.sessionId}` : `Imported into Agent Orchestrator as ${c.sessionId}`;
+      chips.push(h('span', { class: 'id-chip is-ao mono', title: tip }, c.sessionId));
+    }
     return chips;
   }
 
@@ -552,14 +557,15 @@ export function openImport({ onImported, onOpenCard } = {}) {
     let action;
     if (!onBoard) {
       const readd = Boolean(c.sessionId);
+      const native = isNativeRuntime();
       action = h(
         'button',
         {
           class: 'btn btn-sm import-one',
           type: 'button',
           title: readd
-            ? `Session ${c.sessionId} is already in AO without a board card. Click to add a card for it.`
-            : 'Import this session into AO and give it a card',
+            ? (native ? `Session ${c.sessionId} is already imported without a board card. Click to add a card for it.` : `Session ${c.sessionId} is already in AO without a board card. Click to add a card for it.`)
+            : (native ? 'Import this session onto the board and give it a card' : 'Import this session into AO and give it a card'),
         },
         readd ? 'Add Card' : 'Import',
       );
@@ -611,7 +617,14 @@ export function openImport({ onImported, onOpenCard } = {}) {
       return;
     }
     if (view.candidates === null) {
-      listEl.replaceChildren(h('div', { class: 'import-state' }, spinner(15), h('span', null, 'Scanning local Copilot and Codex history through AO...')));
+      listEl.replaceChildren(
+        h(
+          'div',
+          { class: 'import-state' },
+          spinner(15),
+          h('span', null, isNativeRuntime() ? 'Scanning local Copilot and Codex history...' : 'Scanning local Copilot and Codex history through AO...'),
+        ),
+      );
       countEl.textContent = '';
       return;
     }
@@ -622,7 +635,7 @@ export function openImport({ onImported, onOpenCard } = {}) {
     else countEl.textContent = `${list.length} of ${plural(total, 'session')} shown, ${selectedCount} selected`;
     if (list.length === 0) {
       let text = 'No sessions match the filters.';
-      if (total === 0) text = 'AO found no historical sessions.';
+      if (total === 0) text = isNativeRuntime() ? 'No historical sessions were found on this machine.' : 'AO found no historical sessions.';
       else if (view.ai.status === 'done') text = 'The AI found no session for this description. Try other words, or Reset to browse the list.';
       else if (view.query) text = view.searching ? 'Searching...' : 'No session matches. Press AI Search for fuzzy semantic lookup.';
       listEl.replaceChildren(h('div', { class: 'import-state' }, text));
@@ -821,7 +834,9 @@ export function openImport({ onImported, onOpenCard } = {}) {
     h(
       'p',
       { class: 'hint import-hint' },
-      'Typing filters by session ID (native UUID or AO ID), title, folder, branch and what was said in the conversation. Not sure of the words? Press AI Search for fuzzy semantic lookup.',
+      isNativeRuntime()
+        ? 'Typing filters by session ID, title, folder, branch and what was said in the conversation. Not sure of the words? Press AI Search for fuzzy semantic lookup.'
+        : 'Typing filters by session ID (native UUID or AO ID), title, folder, branch and what was said in the conversation. Not sure of the words? Press AI Search for fuzzy semantic lookup.',
     ),
     h('div', { class: 'import-toolbar' }, harness, scope, hideImported),
     banner,
@@ -1049,17 +1064,19 @@ export function openSettings({ onSaved } = {}) {
       full: true,
       hint: 'Applied to newly spawned Copilot and Codex sessions. Bypass permissions (YOLO) skips interactive tool approval prompts, matching local --yolo mode.',
     }),
-    h(
-      'div',
-      { class: 'field full' },
-      h(
-        'label',
-        { class: 'switch' },
-        showOrch,
-        h('span', { class: 'track' }),
-        h('span', { class: 'switch-label' }, 'Show AO orchestrator sessions on the board'),
-      ),
-    ),
+    isNativeRuntime()
+      ? null
+      : h(
+          'div',
+          { class: 'field full' },
+          h(
+            'label',
+            { class: 'switch' },
+            showOrch,
+            h('span', { class: 'track' }),
+            h('span', { class: 'switch-label' }, 'Show AO orchestrator sessions on the board'),
+          ),
+        ),
     h('div', { class: 'field full' }, error),
   );
 

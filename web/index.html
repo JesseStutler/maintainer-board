@@ -25,8 +25,8 @@
           </button>
           <div id="repo-menu" class="repo-menu" role="menu" hidden></div>
         </div>
-        <span id="ao-status" class="pill pill-muted" title="AO daemon status">
-          <span class="dot"></span><span class="pill-label">AO Connecting</span>
+        <span id="ao-status" class="pill pill-muted" title="Agent runtime status">
+          <span class="dot"></span><span class="pill-label">Connecting</span>
         </span>
         <button id="updates-pill" class="pill pill-warning pill-button" type="button" hidden
           title="Cards with unread GitHub updates. Click to show only those cards.">
@@ -37,7 +37,7 @@
         <button id="btn-new" class="btn btn-primary" type="button" title="Create a task or start an agent session (N)">
           <span class="icon" data-icon="plus"></span><span>New Task / Session</span>
         </button>
-        <button id="btn-import" class="btn" type="button" title="Import historical Copilot and Codex sessions through AO">
+        <button id="btn-import" class="btn" type="button" title="Import historical Copilot and Codex sessions">
           <span class="icon" data-icon="history"></span><span>Import History</span>
         </button>
         <button id="btn-sync" class="btn" type="button" title="Sync every linked pull request and issue now">
@@ -62,7 +62,7 @@
 
     <div class="filterbar" role="search">
       <div class="search-group">
-        <label class="search" title="Searches titles, summaries, notes, #numbers, @authors, tags, AO session IDs and the text of session conversations">
+        <label class="search" title="Searches titles, summaries, notes, #numbers, @authors, tags, session IDs and the text of session conversations">
           <span class="icon" data-icon="search"></span>
           <input id="search" type="search" autocomplete="off" spellcheck="false"
             placeholder="Search cards, session ID, chat text" aria-label="Search cards">
