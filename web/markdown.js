@@ -7,12 +7,14 @@
 
 import { copyText } from './util.js';
 import { icon } from './icons.js';
+import { renderMath } from './math.js';
 
 const MAX_DEPTH = 8;
 const MAX_INPUT = 400000;
 
 const LIST_RE = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
 const FENCE_RE = /^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)[^`]*$/;
+const MATH_BLOCK_OPEN_RE = /^ {0,3}(\$\$|\\\[)(.*)$/;
 const HEADING_RE = /^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$/;
 const HR_RE = /^ {0,3}([-*_])(?:\s*\1){2,}\s*$/;
 const QUOTE_RE = /^ {0,3}>/;
@@ -84,10 +86,21 @@ function isTableStart(lines, i) {
   );
 }
 
+function isMathBlockStart(line) {
+  const m = MATH_BLOCK_OPEN_RE.exec(line);
+  if (!m) return false;
+  const close = m[1] === '$$' ? '$$' : '\\]';
+  const rest = m[2];
+  if (rest.trim() === '') return true;
+  const idx = rest.lastIndexOf(close);
+  return idx !== -1 && rest.slice(idx + close.length).trim() === '';
+}
+
 function startsBlock(lines, i) {
   const line = lines[i];
   return (
     FENCE_RE.test(line) ||
+    isMathBlockStart(line) ||
     HEADING_RE.test(line) ||
     HR_RE.test(line) ||
     QUOTE_RE.test(line) ||
@@ -126,6 +139,43 @@ function parseLines(lines, depth) {
       i += 1;
       blocks.push({ t: 'code', lang: fence[2] || '', text: body.join('\n') });
       continue;
+    }
+
+    if (isMathBlockStart(line)) {
+      const m = MATH_BLOCK_OPEN_RE.exec(line);
+      const close = m[1] === '$$' ? '$$' : '\\]';
+      const rest = m[2];
+      if (rest.trim() !== '') {
+        const idx = rest.lastIndexOf(close);
+        const expr = rest.slice(0, idx).trim();
+        blocks.push({ t: 'mathBlock', v: expr });
+        i += 1;
+        continue;
+      }
+      const body = [];
+      let j = i + 1;
+      let closed = false;
+      while (j < lines.length) {
+        const trimmed = lines[j].trim();
+        if (trimmed === close) {
+          closed = true;
+          j += 1;
+          break;
+        }
+        if (trimmed.endsWith(close)) {
+          body.push(trimmed.slice(0, -close.length));
+          closed = true;
+          j += 1;
+          break;
+        }
+        body.push(lines[j]);
+        j += 1;
+      }
+      if (closed) {
+        blocks.push({ t: 'mathBlock', v: body.join('\n').trim() });
+        i = j;
+        continue;
+      }
     }
 
     const heading = HEADING_RE.exec(line);
@@ -354,6 +404,71 @@ function trimUrl(url) {
   }
 }
 
+function findInlineMath(src, i) {
+  const n = src.length;
+  // Escaped LaTeX delimiters: \( ... \) and \[ ... \]
+  if (src[i] === '\\' && (src[i + 1] === '(' || src[i + 1] === '[')) {
+    const display = src[i + 1] === '[';
+    const close = display ? '\\]' : '\\)';
+    let j = i + 2;
+    while (j < n) {
+      if (src[j] === '\\' && src[j + 1] === '\\') {
+        j += 2;
+        continue;
+      }
+      if (src.startsWith(close, j)) {
+        const inner = src.slice(i + 2, j).trim();
+        if (!inner) return null;
+        return { v: inner, display, end: j + 2 };
+      }
+      if (src[j] === '\n' && src[j + 1] === '\n') return null;
+      j += 1;
+    }
+    return null;
+  }
+
+  if (src[i] !== '$') return null;
+  // Inline display math $$...$$
+  if (src[i + 1] === '$') {
+    let j = i + 2;
+    while (j < n - 1) {
+      if (src[j] === '\\') {
+        j += 2;
+        continue;
+      }
+      if (src[j] === '$' && src[j + 1] === '$') {
+        const inner = src.slice(i + 2, j).trim();
+        if (!inner) return null;
+        return { v: inner, display: true, end: j + 2 };
+      }
+      if (src[j] === '\n' && src[j + 1] === '\n') return null;
+      j += 1;
+    }
+    return null;
+  }
+
+  // Inline $...$: opening $ cannot be followed by whitespace, closing $ cannot
+  // be preceded by whitespace or followed by a digit (avoids currency "$5 and $10").
+  if (i + 1 >= n || /\s/.test(src[i + 1])) return null;
+  let j = i + 1;
+  while (j < n) {
+    const c = src[j];
+    if (c === '\\') {
+      j += 2;
+      continue;
+    }
+    if (c === '\n' && src[j + 1] === '\n') return null;
+    if (c === '$') {
+      if (j > i + 1 && !/\s/.test(src[j - 1]) && !(src[j + 1] >= '0' && src[j + 1] <= '9') && src[j + 1] !== '$') {
+        return { v: src.slice(i + 1, j), display: false, end: j + 1 };
+      }
+      return null;
+    }
+    j += 1;
+  }
+  return null;
+}
+
 /** Parses inline Markdown into a node list. */
 export function parseInline(src, depth = 0) {
   const out = [];
@@ -373,10 +488,30 @@ export function parseInline(src, depth = 0) {
   while (i < n) {
     const ch = src[i];
 
+    if (ch === '\\' && (src[i + 1] === '(' || src[i + 1] === '[')) {
+      const m = findInlineMath(src, i);
+      if (m) {
+        flush();
+        out.push({ t: 'math', v: m.v, display: m.display });
+        i = m.end;
+        continue;
+      }
+    }
+
     if (ch === '\\' && i + 1 < n && PUNCT_RE.test(src[i + 1])) {
       buf += src[i + 1];
       i += 2;
       continue;
+    }
+
+    if (ch === '$') {
+      const m = findInlineMath(src, i);
+      if (m) {
+        flush();
+        out.push({ t: 'math', v: m.v, display: m.display });
+        i = m.end;
+        continue;
+      }
     }
 
     if (ch === '\n') {
@@ -503,6 +638,10 @@ function renderInline(nodes, parent) {
         parent.appendChild(code);
         break;
       }
+      case 'math': {
+        parent.appendChild(renderMath(node.v, !!node.display));
+        break;
+      }
       case 'link': {
         const a = el('a');
         a.href = node.href;
@@ -573,6 +712,9 @@ function renderBlocks(blocks, parent) {
         break;
       case 'code':
         parent.appendChild(renderCodeBlock(block));
+        break;
+      case 'mathBlock':
+        parent.appendChild(renderMath(block.v, true));
         break;
       case 'quote': {
         const quote = el('blockquote');

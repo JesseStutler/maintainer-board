@@ -6,6 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseBlocks, parseInline, safeHref } from '../markdown.js';
+import { parseMath } from '../math.js';
 
 const text = (v) => ({ t: 'text', v });
 
@@ -199,3 +200,66 @@ test('pathological input terminates quickly', () => {
   parseBlocks(`${'|a'.repeat(2000)}\n${'|-'.repeat(2000)}\n`);
   assert.ok(Date.now() - started < 5000, `took ${Date.now() - started} ms`);
 });
+
+test('inline and display LaTeX math parsing', () => {
+  const inline = parseInline('Pod needs $k=2$ cards where idle $\\ge 2$ and min is $r_{\\min}$');
+  assert.deepEqual(inline, [
+    text('Pod needs '),
+    { t: 'math', v: 'k=2', display: false },
+    text(' cards where idle '),
+    { t: 'math', v: '\\ge 2', display: false },
+    text(' and min is '),
+    { t: 'math', v: 'r_{\\min}', display: false },
+  ]);
+
+  // Escaped LaTeX delimiters \(...\) and \[...\]
+  assert.deepEqual(parseInline('see \\(a + b\\) and \\[x^2\\]'), [
+    text('see '),
+    { t: 'math', v: 'a + b', display: false },
+    text(' and '),
+    { t: 'math', v: 'x^2', display: true },
+  ]);
+
+  // Display math blocks ($$...$$ single-line and multi-line, and \[...\])
+  assert.deepEqual(parseBlocks('$$\n\\frac{a}{b}\n$$\n\n$$k=2$$\n\n\\[\nr_{\\min} \\ge 2\n\\]'), [
+    { t: 'mathBlock', v: '\\frac{a}{b}' },
+    { t: 'mathBlock', v: 'k=2' },
+    { t: 'mathBlock', v: 'r_{\\min} \\ge 2' },
+  ]);
+
+  // Currency, shell vars, escaped dollars and code spans stay literal.
+  for (const plain of ['costs $5 and $10', '$HOME and $USER', '\\$k=2\\$', '$ 5 + 6 $']) {
+    const nodes = parseInline(plain);
+    assert.ok(nodes.every((n) => n.t === 'text'), `${plain} produced ${JSON.stringify(nodes)}`);
+  }
+  assert.deepEqual(parseInline('`$k=2$`'), [{ t: 'code', v: '$k=2$' }]);
+});
+
+test('LaTeX math AST covers operators, scripts, fractions, roots and environments', () => {
+  assert.deepEqual(parseMath('k=2'), [
+    { t: 'var', v: 'k' },
+    { t: 'op', v: '=' },
+    { t: 'num', v: '2' },
+  ]);
+  assert.deepEqual(parseMath('\\ge 2'), [
+    { t: 'op', v: '\u2265' },
+    { t: 'num', v: '2' },
+  ]);
+  assert.deepEqual(parseMath('r_{\\min}'), [
+    { t: 'script', base: { t: 'var', v: 'r' }, sub: { t: 'group', c: [{ t: 'func', v: 'min' }] }, sup: null },
+  ]);
+  const [frac] = parseMath('\\frac{a+1}{b}');
+  assert.equal(frac.t, 'frac');
+  assert.equal(frac.num.c.length, 3);
+  assert.deepEqual(frac.den.c, [{ t: 'var', v: 'b' }]);
+
+  const [txt] = parseMath('\\text{if } k');
+  assert.deepEqual(txt, { t: 'text', v: 'if ', style: 'roman' });
+
+  const [cases] = parseMath('\\begin{cases} 1 & k \\ge 2 \\\\ 0 & \\text{else} \\end{cases}');
+  assert.equal(cases.t, 'matrix');
+  assert.equal(cases.kind, 'cases');
+  assert.equal(cases.rows.length, 2);
+  assert.equal(cases.rows[0].length, 2);
+});
+

@@ -3705,6 +3705,283 @@ details.section[open] > summary .icon {
   color: var(--text-muted);
 }
 
+/* Inline and display LaTeX math */
+
+.md .math {
+  font-family: "Cambria Math", "STIX Two Math", "Latin Modern Math", "Times New Roman", Georgia, serif;
+  font-size: 1.04em;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.md .math-block {
+  display: block;
+  margin: 10px 0;
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  background: var(--inset);
+  border: 1px solid var(--border-muted);
+  text-align: center;
+  overflow-x: auto;
+  font-size: 1.12em;
+  line-height: 1.45;
+  white-space: normal;
+}
+
+.md .math-var,
+.md .math-style-italic {
+  font-style: italic;
+}
+
+.md .math-num,
+.md .math-func,
+.md .math-sym,
+.md .math-op,
+.md .math-style-roman {
+  font-style: normal;
+}
+
+.md .math-style-bold {
+  font-weight: 700;
+  font-style: normal;
+}
+
+.md .math-style-bold-italic {
+  font-weight: 700;
+  font-style: italic;
+}
+
+.md .math-style-mono {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+  font-style: normal;
+}
+
+.md .math-style-sans {
+  font-family: var(--font-sans);
+  font-style: normal;
+}
+
+.md .math-style-cal {
+  font-family: Georgia, "Times New Roman", serif;
+  font-style: italic;
+}
+
+.md .math-op {
+  padding: 0 0.22em;
+}
+
+.md .math > .math-op:first-child {
+  padding-left: 0;
+}
+
+.md .math-bigop {
+  font-size: 1.25em;
+  vertical-align: -0.06em;
+  padding-right: 0.1em;
+}
+
+.md .math-func {
+  padding: 0 0.08em;
+}
+
+.md .math-text {
+  font-family: var(--font-sans);
+  font-size: 0.92em;
+}
+
+.md .math-space-thin {
+  display: inline-block;
+  width: 0.18em;
+}
+
+.md .math-space-med {
+  display: inline-block;
+  width: 0.28em;
+}
+
+.md .math-space-neg {
+  margin-left: -0.15em;
+}
+
+.md .math-space-quad {
+  display: inline-block;
+  width: 1em;
+}
+
+.md .math-space-qquad {
+  display: inline-block;
+  width: 2em;
+}
+
+.md .math-script {
+  display: inline-flex;
+  align-items: baseline;
+}
+
+.md .math-sub-inline,
+.md .math-sup-inline {
+  font-size: 0.72em;
+  line-height: 0;
+  position: relative;
+}
+
+.md .math-sub-inline {
+  bottom: -0.22em;
+}
+
+.md .math-sup-inline {
+  top: -0.45em;
+}
+
+.md .math-subsup {
+  display: inline-flex;
+  flex-direction: column;
+  justify-content: center;
+  font-size: 0.68em;
+  line-height: 1.05;
+  vertical-align: middle;
+  margin-left: 0.06em;
+  text-align: left;
+}
+
+.md .math-frac {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  vertical-align: middle;
+  margin: 0 0.16em;
+  font-size: 0.88em;
+  line-height: 1.15;
+}
+
+.md .math-frac-num {
+  padding: 0 0.24em 0.08em;
+  border-bottom: 1px solid currentColor;
+}
+
+.md .math-frac-den {
+  padding: 0.08em 0.24em 0;
+}
+
+.md .math-binom {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  margin: 0 0.12em;
+}
+
+.md .math-delim {
+  font-size: 1.55em;
+  font-weight: 300;
+  line-height: 1;
+}
+
+.md .math-binom-body {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  font-size: 0.84em;
+  line-height: 1.1;
+  padding: 0 0.14em;
+}
+
+.md .math-sqrt {
+  display: inline-flex;
+  align-items: baseline;
+  margin: 0 0.08em;
+}
+
+.md .math-sqrt-idx {
+  font-size: 0.68em;
+  margin-right: -0.15em;
+  position: relative;
+  top: -0.5em;
+}
+
+.md .math-sqrt-rad {
+  font-size: 1.12em;
+  line-height: 1;
+}
+
+.md .math-sqrt-body {
+  border-top: 1px solid currentColor;
+  padding: 0.04em 0.18em 0 0.12em;
+  line-height: 1.15;
+}
+
+.md .math-accent {
+  position: relative;
+  display: inline-block;
+}
+
+.md .math-accent-bar {
+  border-top: 1px solid currentColor;
+  padding-top: 0.04em;
+}
+
+.md .math-accent-hat::before,
+.md .math-accent-tilde::before,
+.md .math-accent-vec::before,
+.md .math-accent-dot::before {
+  position: absolute;
+  top: -0.55em;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 0.72em;
+  line-height: 1;
+  font-style: normal;
+}
+
+.md .math-accent-hat::before {
+  content: "^";
+}
+
+.md .math-accent-tilde::before {
+  content: "~";
+}
+
+.md .math-accent-vec::before {
+  content: "\2192";
+}
+
+.md .math-accent-dot::before {
+  content: ".";
+}
+
+.md .math-matrix {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  gap: 0.16em;
+}
+
+.md .math-matrix-delim {
+  font-size: 1.75em;
+  font-weight: 300;
+  line-height: 1;
+}
+
+.md .math-matrix-grid {
+  display: inline-table;
+  border-collapse: separate;
+  border-spacing: 0.55em 0.2em;
+}
+
+.md .math-matrix-row {
+  display: table-row;
+}
+
+.md .math-matrix-cell {
+  display: table-cell;
+  text-align: center;
+  vertical-align: middle;
+}
+
+.md .math-env-cases .math-matrix-cell {
+  text-align: left;
+}
+
 /* Modals */
 
 .modal-backdrop {
