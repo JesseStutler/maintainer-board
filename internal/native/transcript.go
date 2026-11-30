@@ -264,6 +264,23 @@ type seqItem struct {
 	act *ao.ConversationActivity
 }
 
+func (b *convBuffer) userTurnState() (int, string) {
+	if b == nil {
+		return 0, ""
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	count := 0
+	last := ""
+	for _, m := range b.messages {
+		if m.Role == "user" {
+			count++
+			last = strings.TrimSpace(m.Text)
+		}
+	}
+	return count, last
+}
+
 func (b *convBuffer) snapshot(sessionID, harness, controller, title string, q ao.ConversationQuery) *ao.Conversation {
 	b.mu.Lock()
 	defer b.mu.Unlock()

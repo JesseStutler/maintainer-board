@@ -45,10 +45,21 @@ type liveController interface {
 }
 
 type liveEntry struct {
-	ctrl        liveController
-	lastDiskMod time.Time
-	needsReload bool
+	ctrl          liveController
+	replaced      *atomic.Bool
+	lastDiskMod   time.Time
+	diskUserCount int
+	diskLastUser  string
+	pendingUser   string
+	needsReload   bool
 }
+
+type controllerStartFunc func(
+	ctx context.Context,
+	harness, cwd, resumeID, model, effort, approval string,
+	initialBuf *convBuffer,
+	emit func(eventType string, payload map[string]any),
+) (liveController, error)
 
 // Manager implements server.AOClient directly over native `codex app-server`
 // and `copilot --acp` processes, without Agent Orchestrator.
@@ -58,8 +69,11 @@ type Manager struct {
 	projects []ao.Project
 	logger   *slog.Logger
 
-	mu   sync.Mutex
-	live map[string]*liveEntry
+	mu     sync.Mutex
+	live   map[string]*liveEntry
+	waking map[string]int
+
+	controllerStarter controllerStartFunc
 
 	modelsMu    sync.Mutex
 	modelsCache map[string]*ao.AgentModels
@@ -104,6 +118,7 @@ func New(cfg Config) (*Manager, error) {
 		projects:    projects,
 		logger:      cfg.Logger,
 		live:        map[string]*liveEntry{},
+		waking:      map[string]int{},
 		modelsCache: map[string]*ao.AgentModels{},
 		evSubs:      map[int]chan ao.Event{},
 	}, nil
@@ -163,6 +178,9 @@ func (m *Manager) Close() {
 	m.live = map[string]*liveEntry{}
 	m.mu.Unlock()
 	for _, e := range entries {
+		if e.replaced != nil {
+			e.replaced.Store(true)
+		}
 		_ = e.ctrl.Close()
 	}
 }
@@ -238,6 +256,7 @@ func (m *Manager) effectiveApproval(requested string) string {
 func (m *Manager) sessionFromRecord(rec SessionRecord) ao.Session {
 	m.mu.Lock()
 	entry := m.live[rec.ID]
+	waking := m.waking[rec.ID] > 0
 	m.mu.Unlock()
 
 	state := "idle"
@@ -255,6 +274,11 @@ func (m *Manager) sessionFromRecord(rec SessionRecord) ao.Session {
 				lastAct = ts.UTC().Format(time.RFC3339)
 			}
 		}
+	}
+	if needsResume && waking {
+		state = "ready"
+		needsResume = false
+		isTerminated = false
 	}
 	if lastAct == "" {
 		lastAct = rec.UpdatedAt
@@ -326,7 +350,7 @@ func (m *Manager) Spawn(ctx context.Context, req ao.SpawnRequest) (*ao.Session, 
 	projectID, cwd := m.resolveWorkspace(req.ProjectID)
 	approval := m.effectiveApproval(req.ApprovalMode)
 
-	ctrl, err := m.startController(ctx, harness, cwd, "", req.Model, req.Effort, approval, nil)
+	ctrl, replaced, err := m.startController(ctx, harness, cwd, "", req.Model, req.Effort, approval, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -348,19 +372,29 @@ func (m *Manager) Spawn(ctx context.Context, req ao.SpawnRequest) (*ao.Session, 
 		LastActivityAt: now,
 	}
 	if err := m.store.Upsert(rec); err != nil {
+		replaced.Store(true)
 		_ = ctrl.Close()
 		return nil, err
 	}
 
-	m.mu.Lock()
-	m.live[rec.ID] = &liveEntry{
+	prompt := strings.TrimSpace(req.Prompt)
+	entry := &liveEntry{
 		ctrl:        ctrl,
+		replaced:    replaced,
 		lastDiskMod: m.transcriptModTime(harness, rec.ID),
+		pendingUser: prompt,
 	}
+	m.mu.Lock()
+	m.live[rec.ID] = entry
 	m.mu.Unlock()
 
-	if prompt := strings.TrimSpace(req.Prompt); prompt != "" {
+	if prompt != "" {
 		if _, err := ctrl.SendMessage(ctx, prompt, ""); err != nil {
+			m.mu.Lock()
+			if m.live[rec.ID] == entry && entry.pendingUser == prompt {
+				entry.pendingUser = ""
+			}
+			m.mu.Unlock()
 			m.logger.Warn("native spawn initial prompt failed", "session", rec.ID, "err", err)
 		}
 	}
@@ -374,8 +408,12 @@ func (m *Manager) startController(
 	ctx context.Context,
 	harness, cwd, resumeID, model, effort, approval string,
 	initialBuf *convBuffer,
-) (liveController, error) {
+) (liveController, *atomic.Bool, error) {
+	replaced := &atomic.Bool{}
 	emit := func(evType string, payload map[string]any) {
+		if replaced.Load() {
+			return
+		}
 		if evType == "session.updated" {
 			if sid, ok := payload["sessionId"].(string); ok && sid != "" {
 				now := time.Now().UTC().Format(time.RFC3339)
@@ -384,25 +422,125 @@ func (m *Manager) startController(
 					r.LastActivityAt = now
 				})
 				m.mu.Lock()
-				if e := m.live[sid]; e != nil {
+				e := m.live[sid]
+				m.mu.Unlock()
+				if e != nil && e.replaced == replaced {
 					if st, _ := e.ctrl.State(); st == "ready" {
-						e.lastDiskMod = m.transcriptModTime(harness, sid)
+						m.syncDiskBaseline(harness, sid, e)
 					}
 				}
-				m.mu.Unlock()
 			}
+		}
+		if replaced.Load() {
+			return
 		}
 		m.emit(evType, payload)
 	}
 
+	if m.controllerStarter != nil {
+		ctrl, err := m.controllerStarter(ctx, harness, cwd, resumeID, model, effort, approval, initialBuf, emit)
+		return ctrl, replaced, err
+	}
+
 	switch harness {
 	case "codex":
-		return startCodexSession(ctx, m.cfg.CodexPath, cwd, resumeID, model, effort, approval, initialBuf, emit)
+		ctrl, err := startCodexSession(ctx, m.cfg.CodexPath, cwd, resumeID, model, effort, approval, initialBuf, emit)
+		return ctrl, replaced, err
 	case "copilot":
-		return startCopilotSession(ctx, m.cfg.CopilotPath, cwd, resumeID, model, effort, approval, initialBuf, emit)
+		ctrl, err := startCopilotSession(ctx, m.cfg.CopilotPath, cwd, resumeID, model, effort, approval, initialBuf, emit)
+		return ctrl, replaced, err
 	default:
-		return nil, fmt.Errorf("unsupported harness %q", harness)
+		return nil, replaced, fmt.Errorf("unsupported harness %q", harness)
 	}
+}
+
+func (m *Manager) syncDiskBaseline(harness, sessionID string, entry *liveEntry) {
+	diskMod := m.transcriptModTime(harness, sessionID)
+	buf, err := m.readDiskTranscript(harness, sessionID)
+	diskUsers, diskLast := 0, ""
+	hasDisk := err == nil && buf != nil
+	if hasDisk {
+		diskUsers, diskLast = buf.userTurnState()
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.live[sessionID] != entry {
+		return
+	}
+	if !diskMod.IsZero() {
+		entry.lastDiskMod = diskMod
+	}
+	if !hasDisk {
+		return
+	}
+	if diskUsers > entry.diskUserCount || (diskUsers == entry.diskUserCount && diskLast != "") {
+		if entry.pendingUser != "" && (diskUsers > entry.diskUserCount || diskLast == entry.pendingUser) {
+			entry.pendingUser = ""
+		}
+		entry.diskUserCount = diskUsers
+		entry.diskLastUser = diskLast
+	}
+}
+
+// checkExternalDiskTurns reports whether another CLI process (such as a local
+// terminal) wrote newer user turns to disk since this live controller was last
+// synced. Trailing metadata or delayed flushes from our own process advance
+// lastDiskMod without triggering a reload.
+func (m *Manager) checkExternalDiskTurns(rec SessionRecord, entry *liveEntry) (bool, *convBuffer) {
+	m.mu.Lock()
+	if m.live[rec.ID] != entry {
+		m.mu.Unlock()
+		return false, nil
+	}
+	if entry.needsReload {
+		m.mu.Unlock()
+		buf, _ := m.readDiskTranscript(rec.Harness, rec.ID)
+		return true, buf
+	}
+	lastMod := entry.lastDiskMod
+	m.mu.Unlock()
+
+	diskMod := m.transcriptModTime(rec.Harness, rec.ID)
+	if diskMod.IsZero() || (!lastMod.IsZero() && !diskMod.After(lastMod)) {
+		return false, nil
+	}
+
+	buf, err := m.readDiskTranscript(rec.Harness, rec.ID)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			m.logger.Warn("read native transcript failed", "session", rec.ID, "err", err)
+		}
+		return false, nil
+	}
+	diskUsers, diskLast := buf.userTurnState()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.live[rec.ID] != entry {
+		return false, nil
+	}
+	if entry.needsReload {
+		return true, buf
+	}
+
+	if entry.pendingUser != "" && diskUsers == entry.diskUserCount+1 && diskLast == entry.pendingUser {
+		entry.diskUserCount = diskUsers
+		entry.diskLastUser = diskLast
+		entry.pendingUser = ""
+		entry.lastDiskMod = diskMod
+		return false, nil
+	}
+
+	external := diskUsers > entry.diskUserCount ||
+		(diskUsers > 0 && diskUsers == entry.diskUserCount && entry.diskLastUser != "" && diskLast != "" && diskLast != entry.diskLastUser)
+	if external {
+		entry.needsReload = true
+		return true, buf
+	}
+
+	entry.lastDiskMod = diskMod
+	return false, nil
 }
 
 func (m *Manager) transcriptModTime(harness, sessionID string) time.Time {
@@ -435,7 +573,7 @@ func (m *Manager) readDiskTranscript(harness, sessionID string) (*convBuffer, er
 	}
 }
 
-func (m *Manager) ensureLive(ctx context.Context, sessionID string) (SessionRecord, liveController, error) {
+func (m *Manager) ensureLive(ctx context.Context, sessionID string, keepAliveView bool) (SessionRecord, *liveEntry, error) {
 	rec, ok := m.store.Get(sessionID)
 	if !ok {
 		return SessionRecord{}, nil, notFoundErr(sessionID)
@@ -443,31 +581,64 @@ func (m *Manager) ensureLive(ctx context.Context, sessionID string) (SessionReco
 
 	m.mu.Lock()
 	entry := m.live[sessionID]
-	var staleCtrl liveController
+	m.mu.Unlock()
+
 	if entry != nil {
 		st, _ := entry.ctrl.State()
-		if st == "exited" {
-			delete(m.live, sessionID)
-			entry = nil
-		} else if st != "active" {
-			// If the user continued this session in a local terminal, the disk
-			// transcript is newer than our last turn; reload so both sides stay
-			// in sync before sending the next turn.
-			diskMod := m.transcriptModTime(rec.Harness, rec.ID)
-			if entry.needsReload || (!entry.lastDiskMod.IsZero() && diskMod.After(entry.lastDiskMod.Add(2*time.Second))) {
-				staleCtrl = entry.ctrl
-				delete(m.live, sessionID)
-				entry = nil
+		if st == "active" {
+			return rec, entry, nil
+		}
+		if st != "exited" {
+			external, _ := m.checkExternalDiskTurns(rec, entry)
+			if !external {
+				return rec, entry, nil
 			}
 		}
 	}
+
+	var staleCtrl liveController
+	markWaking := keepAliveView || entry != nil
+	m.mu.Lock()
+	if cur := m.live[sessionID]; cur != nil {
+		st, _ := cur.ctrl.State()
+		if st == "active" {
+			m.mu.Unlock()
+			return rec, cur, nil
+		}
+		if cur != entry && st != "exited" && !cur.needsReload {
+			m.mu.Unlock()
+			return rec, cur, nil
+		}
+		if cur.replaced != nil {
+			cur.replaced.Store(true)
+		}
+		staleCtrl = cur.ctrl
+		delete(m.live, sessionID)
+		markWaking = true
+	}
+	if markWaking {
+		m.waking[sessionID]++
+	}
 	m.mu.Unlock()
+
+	succeeded := false
+	if markWaking {
+		defer func() {
+			m.mu.Lock()
+			if n := m.waking[sessionID] - 1; n <= 0 {
+				delete(m.waking, sessionID)
+			} else {
+				m.waking[sessionID] = n
+			}
+			m.mu.Unlock()
+			if !succeeded {
+				m.emit("session.updated", map[string]any{"sessionId": sessionID})
+			}
+		}()
+	}
 
 	if staleCtrl != nil {
 		_ = staleCtrl.Close()
-	}
-	if entry != nil {
-		return rec, entry.ctrl, nil
 	}
 
 	cwd := rec.CWD
@@ -479,8 +650,10 @@ func (m *Manager) ensureLive(ctx context.Context, sessionID string) (SessionReco
 	}
 
 	diskBuf, _ := m.readDiskTranscript(rec.Harness, rec.ID)
+	diskMod := m.transcriptModTime(rec.Harness, rec.ID)
+	diskUsers, diskLast := diskBuf.userTurnState()
 	approval := m.effectiveApproval(rec.ApprovalMode)
-	ctrl, err := m.startController(ctx, rec.Harness, cwd, rec.ID, rec.Model, rec.Effort, approval, diskBuf)
+	ctrl, replaced, err := m.startController(ctx, rec.Harness, cwd, rec.ID, rec.Model, rec.Effort, approval, diskBuf)
 	if err != nil {
 		return rec, nil, err
 	}
@@ -498,15 +671,23 @@ func (m *Manager) ensureLive(ctx context.Context, sessionID string) (SessionReco
 		}
 	})
 
-	m.mu.Lock()
-	m.live[rec.ID] = &liveEntry{
-		ctrl:        ctrl,
-		lastDiskMod: m.transcriptModTime(rec.Harness, rec.ID),
+	if newerMod := m.transcriptModTime(rec.Harness, rec.ID); !newerMod.IsZero() {
+		diskMod = newerMod
 	}
+	newEntry := &liveEntry{
+		ctrl:          ctrl,
+		replaced:      replaced,
+		lastDiskMod:   diskMod,
+		diskUserCount: diskUsers,
+		diskLastUser:  diskLast,
+	}
+	m.mu.Lock()
+	m.live[rec.ID] = newEntry
 	m.mu.Unlock()
+	succeeded = true
 
 	m.emit("session.updated", map[string]any{"sessionId": rec.ID})
-	return updated, ctrl, nil
+	return updated, newEntry, nil
 }
 
 // Conversation returns the conversation history and live streaming buffer for
@@ -528,15 +709,12 @@ func (m *Manager) Conversation(_ context.Context, sessionID string, q ao.Convers
 			return entry.ctrl.Conversation(rec.DisplayName, q), nil
 		}
 		if st != "exited" {
-			diskMod := m.transcriptModTime(rec.Harness, rec.ID)
-			if !entry.lastDiskMod.IsZero() && diskMod.After(entry.lastDiskMod.Add(2*time.Second)) {
-				m.mu.Lock()
-				if cur := m.live[sessionID]; cur == entry {
-					cur.needsReload = true
-				}
-				m.mu.Unlock()
-			} else {
+			external, diskBuf := m.checkExternalDiskTurns(rec, entry)
+			if !external {
 				return entry.ctrl.Conversation(rec.DisplayName, q), nil
+			}
+			if diskBuf != nil {
+				return diskBuf.snapshot(rec.ID, rec.Harness, "native", rec.DisplayName, q), nil
 			}
 		}
 	}
@@ -553,11 +731,28 @@ func (m *Manager) Conversation(_ context.Context, sessionID string, q ao.Convers
 
 // SendMessage sends a user prompt to the native session, resuming it on demand.
 func (m *Manager) SendMessage(ctx context.Context, sessionID, text, clientMessageID string) (*ao.SendResult, error) {
-	_, ctrl, err := m.ensureLive(ctx, sessionID)
+	_, entry, err := m.ensureLive(ctx, sessionID, true)
 	if err != nil {
 		return nil, err
 	}
-	return ctrl.SendMessage(ctx, text, clientMessageID)
+	trimmed := strings.TrimSpace(text)
+	m.mu.Lock()
+	prevPending := entry.pendingUser
+	if m.live[sessionID] == entry && trimmed != "" {
+		entry.pendingUser = trimmed
+	}
+	m.mu.Unlock()
+
+	res, err := entry.ctrl.SendMessage(ctx, text, clientMessageID)
+	if err != nil {
+		m.mu.Lock()
+		if m.live[sessionID] == entry && entry.pendingUser == trimmed {
+			entry.pendingUser = prevPending
+		}
+		m.mu.Unlock()
+		return nil, err
+	}
+	return res, nil
 }
 
 // Interrupt cancels the in-flight turn on a running session.
@@ -573,7 +768,7 @@ func (m *Manager) Interrupt(ctx context.Context, sessionID string) error {
 
 // Resume starts the native CLI process for an idle or stopped session.
 func (m *Manager) Resume(ctx context.Context, sessionID string) (*ao.Session, error) {
-	rec, _, err := m.ensureLive(ctx, sessionID)
+	rec, _, err := m.ensureLive(ctx, sessionID, false)
 	if err != nil {
 		return nil, err
 	}
@@ -591,6 +786,9 @@ func (m *Manager) Kill(_ context.Context, sessionID string) error {
 	delete(m.live, sessionID)
 	m.mu.Unlock()
 	if entry != nil {
+		if entry.replaced != nil {
+			entry.replaced.Store(true)
+		}
 		_ = entry.ctrl.Close()
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -610,6 +808,9 @@ func (m *Manager) DeleteSession(_ context.Context, sessionID string, _ bool) err
 	delete(m.live, sessionID)
 	m.mu.Unlock()
 	if entry != nil {
+		if entry.replaced != nil {
+			entry.replaced.Store(true)
+		}
 		_ = entry.ctrl.Close()
 	}
 	if err := m.store.Delete(sessionID); err != nil {
