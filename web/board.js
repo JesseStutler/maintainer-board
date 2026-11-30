@@ -84,7 +84,7 @@ function openCardMenu(card, pos) {
         handlers.onOpenCardNewTab(card.id);
       },
     },
-    icon('external', 13),
+    icon('new-tab', 13),
     h('span', null, 'Open in new tab'),
   );
 

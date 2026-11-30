@@ -231,8 +231,8 @@ function build(card) {
   els.openGitHub = h(
     'a',
     { class: 'btn btn-sm btn-collapsible', target: '_blank', rel: 'noopener noreferrer', title: 'Open the linked pull request or issue on GitHub' },
-    icon('external', 14),
-    h('span', { class: 'btn-label' }, 'Open GitHub'),
+    icon('github', 14),
+    h('span', { class: 'btn-label' }, 'GitHub'),
   );
 
   // Category, column and auto-move sit in the header of the side drawer
@@ -263,7 +263,7 @@ function build(card) {
   const openTabBtn = h(
     'button',
     {
-      class: 'btn btn-ghost btn-icon btn-sm',
+      class: 'btn btn-sm btn-collapsible',
       type: 'button',
       title: 'Open this card in a new browser tab',
       'aria-label': 'Open card in new tab',
@@ -274,7 +274,8 @@ function build(card) {
         window.open(url, '_blank', 'noopener');
       },
     },
-    icon('external', 14),
+    icon('new-tab', 14),
+    h('span', { class: 'btn-label' }, 'New Tab'),
   );
 
   const top = h(
