@@ -475,7 +475,7 @@ func (m *Manager) syncDiskBaseline(harness, sessionID string, entry *liveEntry) 
 		return
 	}
 	if diskUsers > entry.diskUserCount || (diskUsers == entry.diskUserCount && diskLast != "") {
-		if entry.pendingUser != "" && (diskUsers > entry.diskUserCount || diskLast == entry.pendingUser) {
+		if entry.pendingUser != "" && diskLast == entry.pendingUser {
 			entry.pendingUser = ""
 		}
 		entry.diskUserCount = diskUsers

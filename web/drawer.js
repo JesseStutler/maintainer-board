@@ -2083,7 +2083,9 @@ function updateComposer() {
   els.send.disabled = !sendable || ctx.sending || els.composerInput.value.trim() === '';
   els.stop.hidden = !isSessionActive(card);
   const workingHint = isNativeRuntime()
-    ? `${harness} is working. New messages are queued.`
+    ? (card.session && card.session.harness === 'codex'
+      ? `${harness} is working. Send to steer the current turn.`
+      : `${harness} is working. New messages are queued for the next turn.`)
     : `${harness} is working. New messages are queued by AO.`;
   els.composerHint.textContent = isSessionActive(card) ? workingHint : 'Enter to send, Ctrl+Enter for newline';
 }

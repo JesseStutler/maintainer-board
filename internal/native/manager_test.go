@@ -2,6 +2,7 @@ package native
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -517,6 +518,264 @@ func TestReloadOnExternalTurnNeverFlashesNeedsResume(t *testing.T) {
 	}
 	if !sessions[0].NeedsResume {
 		t.Fatalf("expected NeedsResume=true after failed restart, got %+v", sessions[0])
+	}
+}
+
+type fakeRPC struct {
+	mu      sync.Mutex
+	alive   bool
+	onCall  func(ctx context.Context, method string, params any, out any) error
+	notifs  []string
+}
+
+func (f *fakeRPC) Call(ctx context.Context, method string, params any, out any) error {
+	if f.onCall != nil {
+		return f.onCall(ctx, method, params, out)
+	}
+	return nil
+}
+func (f *fakeRPC) Notify(method string, _ any) error {
+	f.mu.Lock()
+	f.notifs = append(f.notifs, method)
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeRPC) Alive() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.alive
+}
+func (f *fakeRPC) Close() error {
+	f.mu.Lock()
+	f.alive = false
+	f.mu.Unlock()
+	return nil
+}
+
+func TestCopilotQueuesMessagesWhileActiveAndClearsOnInterrupt(t *testing.T) {
+	started := make(chan string, 4)
+	release := make(chan struct{}, 4)
+	var inFlight atomic.Int32
+	var maxConcurrent atomic.Int32
+
+	rpc := &fakeRPC{
+		alive: true,
+		onCall: func(_ context.Context, method string, params any, _ any) error {
+			if method != "session/prompt" {
+				return nil
+			}
+			cur := inFlight.Add(1)
+			for {
+				prev := maxConcurrent.Load()
+				if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+			m := params.(map[string]any)
+			prompt := m["prompt"].([]map[string]any)[0]["text"].(string)
+			started <- prompt
+			<-release
+			return nil
+		},
+	}
+
+	ctrl := &copilotController{
+		id:    "cop-1",
+		rpc:   rpc,
+		buf:   newConvBuffer(),
+		emit:  func(string, map[string]any) {},
+		state: "ready",
+	}
+
+	ctx := context.Background()
+	r1, err := ctrl.SendMessage(ctx, "first", "c1")
+	if err != nil || r1.State != "active" {
+		t.Fatalf("first SendMessage = %+v, %v", r1, err)
+	}
+	if got := <-started; got != "first" {
+		t.Fatalf("started[0] = %q, want first", got)
+	}
+
+	r2, err := ctrl.SendMessage(ctx, "second", "c2")
+	if err != nil || r2.State != "queued" {
+		t.Fatalf("second SendMessage = %+v, %v", r2, err)
+	}
+	r3, err := ctrl.SendMessage(ctx, "third", "c3")
+	if err != nil || r3.State != "queued" {
+		t.Fatalf("third SendMessage = %+v, %v", r3, err)
+	}
+
+	// All three user messages should already be visible in Conversation.
+	conv := ctrl.Conversation("Copilot", ao.ConversationQuery{})
+	if len(conv.Messages) != 3 || conv.Messages[1].ClientMessageID != "c2" || conv.Messages[2].ClientMessageID != "c3" {
+		t.Fatalf("unexpected conversation messages: %+v", conv.Messages)
+	}
+
+	// Release Turn 1 -> Turn 2 should run automatically in FIFO order.
+	release <- struct{}{}
+	if got := <-started; got != "second" {
+		t.Fatalf("started[1] = %q, want second", got)
+	}
+	release <- struct{}{}
+	if got := <-started; got != "third" {
+		t.Fatalf("started[2] = %q, want third", got)
+	}
+	release <- struct{}{}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if st, _ := ctrl.State(); st == "ready" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if st, _ := ctrl.State(); st != "ready" {
+		t.Fatalf("expected ready after draining queue, got %q", st)
+	}
+	if maxConcurrent.Load() != 1 {
+		t.Fatalf("max concurrent session/prompt calls = %d, want 1", maxConcurrent.Load())
+	}
+
+	// Interrupt must cancel the active turn and drop queued follow-ups.
+	if _, err := ctrl.SendMessage(ctx, "fourth", "c4"); err != nil {
+		t.Fatalf("fourth SendMessage: %v", err)
+	}
+	if got := <-started; got != "fourth" {
+		t.Fatalf("started[3] = %q, want fourth", got)
+	}
+	if _, err := ctrl.SendMessage(ctx, "dropped", "c5"); err != nil {
+		t.Fatalf("fifth SendMessage: %v", err)
+	}
+	if err := ctrl.Interrupt(ctx); err != nil {
+		t.Fatalf("Interrupt: %v", err)
+	}
+	release <- struct{}{}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if st, _ := ctrl.State(); st == "ready" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	select {
+	case extra := <-started:
+		t.Fatalf("queued message %q ran after Interrupt", extra)
+	default:
+	}
+}
+
+func TestCodexSteersActiveTurnAndFallsBackToQueue(t *testing.T) {
+	var mu sync.Mutex
+	var calls []string
+	var steerExpectedTurn string
+	var steerClientID string
+	steerErr := atomic.Bool{}
+	queuedStarted := make(chan string, 2)
+	turnSeq := 0
+
+	rpc := &fakeRPC{alive: true}
+	ctrl := &codexController{
+		id:    "codex-thread-1",
+		rpc:   rpc,
+		buf:   newConvBuffer(),
+		emit:  func(string, map[string]any) {},
+		state: "ready",
+	}
+
+	rpc.onCall = func(_ context.Context, method string, params any, out any) error {
+		mu.Lock()
+		calls = append(calls, method)
+		mu.Unlock()
+		switch method {
+		case "turn/start":
+			turnSeq++
+			tid := "turn-" + string(rune('0'+turnSeq))
+			m := params.(map[string]any)
+			txt := m["input"].([]map[string]any)[0]["text"].(string)
+			b, _ := json.Marshal(map[string]any{"turn": map[string]any{"id": tid, "status": "inProgress"}})
+			_ = json.Unmarshal(b, out)
+			if turnSeq >= 2 {
+				queuedStarted <- txt
+			}
+			return nil
+		case "turn/steer":
+			m := params.(map[string]any)
+			mu.Lock()
+			steerExpectedTurn = m["expectedTurnId"].(string)
+			if cid, ok := m["clientUserMessageId"].(string); ok {
+				steerClientID = cid
+			}
+			mu.Unlock()
+			if steerErr.Load() {
+				return errors.New("cannot steer active turn")
+			}
+			b, _ := json.Marshal(map[string]any{"turnId": m["expectedTurnId"]})
+			_ = json.Unmarshal(b, out)
+			return nil
+		}
+		return nil
+	}
+
+	ctx := context.Background()
+	r1, err := ctrl.SendMessage(ctx, "initial prompt", "m1")
+	if err != nil || r1.TurnID != "turn-1" || r1.State != "active" {
+		t.Fatalf("first SendMessage = %+v, %v", r1, err)
+	}
+
+	// Mid-turn follow-up should invoke native turn/steer and preserve initial user msg.
+	r2, err := ctrl.SendMessage(ctx, "steer supplement", "m2")
+	if err != nil || r2.TurnID != "turn-1" || r2.State != "active" {
+		t.Fatalf("steer SendMessage = %+v, %v", r2, err)
+	}
+	mu.Lock()
+	gotTurn, gotCID := steerExpectedTurn, steerClientID
+	mu.Unlock()
+	if gotTurn != "turn-1" || gotCID != "m2" {
+		t.Fatalf("turn/steer params = (%q, %q), want (turn-1, m2)", gotTurn, gotCID)
+	}
+
+	// Non-steerable active turn should queue and start automatically on turn/completed.
+	steerErr.Store(true)
+	r3, err := ctrl.SendMessage(ctx, "queued after compact", "m3")
+	if err != nil || r3.State != "queued" {
+		t.Fatalf("queued SendMessage = %+v, %v", r3, err)
+	}
+
+	conv := ctrl.Conversation("Codex", ao.ConversationQuery{})
+	if len(conv.Messages) != 3 ||
+		conv.Messages[0].Text != "initial prompt" ||
+		conv.Messages[1].Text != "steer supplement" ||
+		conv.Messages[2].Text != "queued after compact" {
+		t.Fatalf("unexpected conversation messages: %+v", conv.Messages)
+	}
+
+	// Simulate turn/completed -> queued prompt starts via turn/start automatically.
+	ctrl.handleNotify("turn/completed", json.RawMessage(`{"turn":{"id":"turn-1"}}`))
+	select {
+	case txt := <-queuedStarted:
+		if txt != "queued after compact" {
+			t.Fatalf("queued turn text = %q, want queued after compact", txt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for queued Codex turn to start")
+	}
+
+	// Wait for activeTurnID to become turn-2, then finish turn-2 cleanly.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		ctrl.mu.Lock()
+		tid := ctrl.activeTurnID
+		ctrl.mu.Unlock()
+		if tid == "turn-2" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	ctrl.handleNotify("turn/completed", json.RawMessage(`{"turn":{"id":"turn-2"}}`))
+	if st, _ := ctrl.State(); st != "ready" {
+		t.Fatalf("expected ready after turn-2 completion, got %q", st)
 	}
 }
 

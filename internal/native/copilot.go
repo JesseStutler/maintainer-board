@@ -31,7 +31,7 @@ func copilotAllowAllValue(mode string) string {
 type copilotController struct {
 	id   string
 	cwd  string
-	rpc  *rpcConn
+	rpc  rpcClient
 	buf  *convBuffer
 	emit func(eventType string, payload map[string]any)
 
@@ -41,6 +41,8 @@ type copilotController struct {
 	state        string // "ready", "active", "exited"
 	activeTurnID string
 	streamMsgID  string
+	queue        []queuedPrompt
+	interrupted  bool
 	model        string
 	effort       string
 	approvalMode string
@@ -303,13 +305,28 @@ func (c *copilotController) UpdateSettings(s ao.ConversationTurnSettings) ao.Con
 
 func (c *copilotController) SendMessage(_ context.Context, text, clientMsgID string) (*ao.SendResult, error) {
 	turnID := fmt.Sprintf("turn-%d", c.turnSeq.Add(1))
+	item := queuedPrompt{turnID: turnID, text: text, clientMsgID: clientMsgID}
 
 	c.mu.Lock()
-	if c.state == "active" {
+	if c.state == "exited" || !c.rpc.Alive() {
 		c.mu.Unlock()
-		return nil, fmt.Errorf("session is already running a turn")
+		return nil, fmt.Errorf("copilot session process exited")
+	}
+	if c.state == "active" {
+		c.queue = append(c.queue, item)
+		c.lastActivity = time.Now().UTC()
+		c.mu.Unlock()
+
+		msg := c.buf.upsertMessage("user-"+turnID, "user", text, turnID, clientMsgID, "", false)
+		c.emit("conversation.updated", map[string]any{"sessionId": c.id, "sequence": msg.Sequence})
+		c.emit("session.updated", map[string]any{"sessionId": c.id})
+		return &ao.SendResult{
+			TurnID: turnID,
+			State:  "queued",
+		}, nil
 	}
 	c.state = "active"
+	c.interrupted = false
 	c.activeTurnID = turnID
 	c.streamMsgID = "assistant-" + turnID
 	c.lastActivity = time.Now().UTC()
@@ -319,29 +336,9 @@ func (c *copilotController) SendMessage(_ context.Context, text, clientMsgID str
 	c.emit("conversation.updated", map[string]any{"sessionId": c.id, "sequence": msg.Sequence})
 	c.emit("session.updated", map[string]any{"sessionId": c.id})
 
-	// session/prompt blocks until the Copilot turn finishes; run asynchronously
-	// so the HTTP endpoint returns immediately while updates stream over SSE.
-	go func() {
-		var res struct {
-			StopReason string `json:"stopReason"`
-		}
-		err := c.rpc.Call(context.Background(), "session/prompt", map[string]any{
-			"sessionId": c.id,
-			"prompt":    []map[string]any{{"type": "text", "text": text}},
-		}, &res)
-		if err != nil {
-			c.buf.upsertActivity("err-"+turnID, "tool", "failed", fmt.Sprintf("Turn error: %v", err), nil, turnID, "")
-		}
-		c.buf.finishStreaming(turnID)
-		c.mu.Lock()
-		c.state = "ready"
-		c.activeTurnID = ""
-		c.streamMsgID = ""
-		c.lastActivity = time.Now().UTC()
-		c.mu.Unlock()
-		c.emit("conversation.updated", map[string]any{"sessionId": c.id})
-		c.emit("session.updated", map[string]any{"sessionId": c.id})
-	}()
+	// session/prompt blocks until the Copilot turn finishes; drain the initial
+	// prompt and any messages queued while active sequentially in the background.
+	go c.runTurnLoop(item)
 
 	return &ao.SendResult{
 		TurnID: turnID,
@@ -349,7 +346,63 @@ func (c *copilotController) SendMessage(_ context.Context, text, clientMsgID str
 	}, nil
 }
 
+func (c *copilotController) runTurnLoop(cur queuedPrompt) {
+	for {
+		var res struct {
+			StopReason string `json:"stopReason"`
+		}
+		err := c.rpc.Call(context.Background(), "session/prompt", map[string]any{
+			"sessionId": c.id,
+			"prompt":    []map[string]any{{"type": "text", "text": cur.text}},
+		}, &res)
+		if err != nil {
+			c.buf.upsertActivity("err-"+cur.turnID, "tool", "failed", fmt.Sprintf("Turn error: %v", err), nil, cur.turnID, "")
+		}
+		c.buf.finishStreaming(cur.turnID)
+
+		c.mu.Lock()
+		if c.state == "exited" || !c.rpc.Alive() {
+			c.state = "exited"
+			c.activeTurnID = ""
+			c.streamMsgID = ""
+			c.queue = nil
+			c.interrupted = false
+			c.lastActivity = time.Now().UTC()
+			c.mu.Unlock()
+			c.emit("conversation.updated", map[string]any{"sessionId": c.id})
+			c.emit("session.updated", map[string]any{"sessionId": c.id})
+			return
+		}
+		if len(c.queue) == 0 || c.interrupted {
+			c.interrupted = false
+			c.queue = nil
+			c.state = "ready"
+			c.activeTurnID = ""
+			c.streamMsgID = ""
+			c.lastActivity = time.Now().UTC()
+			c.mu.Unlock()
+			c.emit("conversation.updated", map[string]any{"sessionId": c.id})
+			c.emit("session.updated", map[string]any{"sessionId": c.id})
+			return
+		}
+		next := c.queue[0]
+		c.queue = c.queue[1:]
+		c.activeTurnID = next.turnID
+		c.streamMsgID = "assistant-" + next.turnID
+		c.lastActivity = time.Now().UTC()
+		c.mu.Unlock()
+
+		c.emit("conversation.updated", map[string]any{"sessionId": c.id})
+		c.emit("session.updated", map[string]any{"sessionId": c.id})
+		cur = next
+	}
+}
+
 func (c *copilotController) Interrupt(_ context.Context) error {
+	c.mu.Lock()
+	c.interrupted = true
+	c.queue = nil
+	c.mu.Unlock()
 	return c.rpc.Notify("session/cancel", map[string]any{
 		"sessionId": c.id,
 	})
@@ -552,6 +605,9 @@ func (c *copilotController) handleExit(_ error) {
 	c.mu.Lock()
 	c.state = "exited"
 	c.activeTurnID = ""
+	c.streamMsgID = ""
+	c.queue = nil
+	c.interrupted = false
 	c.mu.Unlock()
 	c.emit("session.updated", map[string]any{"sessionId": c.id})
 }

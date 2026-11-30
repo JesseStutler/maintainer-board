@@ -39,6 +39,21 @@ type rpcPending struct {
 	done   chan struct{}
 }
 
+// rpcClient abstracts the JSON-RPC 2.0 connection used by native controllers.
+type rpcClient interface {
+	Call(ctx context.Context, method string, params any, out any) error
+	Notify(method string, params any) error
+	Alive() bool
+	Close() error
+}
+
+// queuedPrompt holds a user message waiting for the active turn to finish.
+type queuedPrompt struct {
+	turnID      string
+	text        string
+	clientMsgID string
+}
+
 // rpcConn manages one newline-delimited JSON-RPC 2.0 subprocess over stdio.
 type rpcConn struct {
 	cmd    *exec.Cmd

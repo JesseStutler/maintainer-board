@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"maintainer-board/internal/ao"
@@ -29,13 +30,17 @@ func codexApprovalSettings(mode string) (approvalPolicy, sandbox string, sandbox
 type codexController struct {
 	id   string
 	cwd  string
-	rpc  *rpcConn
+	rpc  rpcClient
 	buf  *convBuffer
 	emit func(eventType string, payload map[string]any)
+
+	msgSeq atomic.Int64
 
 	mu           sync.Mutex
 	state        string // "ready", "active", "exited"
 	activeTurnID string
+	queue        []queuedPrompt
+	interrupted  bool
 	model        string
 	effort       string
 	approvalMode string
@@ -299,7 +304,7 @@ func (c *codexController) UpdateSettings(s ao.ConversationTurnSettings) ao.Conve
 	}
 }
 
-func (c *codexController) SendMessage(ctx context.Context, text, clientMsgID string) (*ao.SendResult, error) {
+func (c *codexController) turnStartParams(text string) map[string]any {
 	c.mu.Lock()
 	model := c.model
 	effort := c.effort
@@ -319,7 +324,96 @@ func (c *codexController) SendMessage(ctx context.Context, text, clientMsgID str
 	if effort != "" {
 		params["effort"] = effort
 	}
+	return params
+}
 
+func (c *codexController) enqueueMessage(text, clientMsgID, activeTurnID string) *ao.SendResult {
+	msgID := fmt.Sprintf("user-queued-%d", c.msgSeq.Add(1))
+	c.queue = append(c.queue, queuedPrompt{turnID: msgID, text: text, clientMsgID: clientMsgID})
+	c.lastActivity = time.Now().UTC()
+	return &ao.SendResult{
+		TurnID: activeTurnID,
+		State:  "queued",
+	}
+}
+
+func (c *codexController) SendMessage(ctx context.Context, text, clientMsgID string) (*ao.SendResult, error) {
+	c.mu.Lock()
+	if c.state == "exited" || !c.rpc.Alive() {
+		c.mu.Unlock()
+		return nil, fmt.Errorf("codex session process exited")
+	}
+	if c.state == "active" {
+		activeTurnID := c.activeTurnID
+		if activeTurnID == "" {
+			// A queued follow-up turn is in the middle of starting; append behind it.
+			res := c.enqueueMessage(text, clientMsgID, "")
+			msgID := c.queue[len(c.queue)-1].turnID
+			c.mu.Unlock()
+
+			msg := c.buf.upsertMessage(msgID, "user", text, "", clientMsgID, "", false)
+			c.emit("conversation.updated", map[string]any{"sessionId": c.id, "sequence": msg.Sequence})
+			c.emit("session.updated", map[string]any{"sessionId": c.id})
+			return res, nil
+		}
+		c.mu.Unlock()
+
+		// Codex app-server natively supports steering the active turn mid-flight.
+		steerParams := map[string]any{
+			"threadId":       c.id,
+			"expectedTurnId": activeTurnID,
+			"input":          []map[string]any{{"type": "text", "text": text}},
+		}
+		if clientMsgID != "" {
+			steerParams["clientUserMessageId"] = clientMsgID
+		}
+		var steerRes struct {
+			TurnID string `json:"turnId"`
+		}
+		if err := c.rpc.Call(ctx, "turn/steer", steerParams, &steerRes); err == nil {
+			turnID := steerRes.TurnID
+			if turnID == "" {
+				turnID = activeTurnID
+			}
+			c.mu.Lock()
+			c.lastActivity = time.Now().UTC()
+			c.mu.Unlock()
+
+			msgID := fmt.Sprintf("user-steer-%d", c.msgSeq.Add(1))
+			msg := c.buf.upsertMessage(msgID, "user", text, turnID, clientMsgID, "", false)
+			c.emit("conversation.updated", map[string]any{"sessionId": c.id, "sequence": msg.Sequence})
+			c.emit("session.updated", map[string]any{"sessionId": c.id})
+			return &ao.SendResult{
+				TurnID: turnID,
+				State:  "active",
+			}, nil
+		} else {
+			// If the active turn cannot be steered (e.g., /compact or /review),
+			// queue the prompt for the next turn. If the turn finished in the
+			// meantime, fall through to start a fresh turn immediately.
+			c.mu.Lock()
+			if c.state == "exited" || !c.rpc.Alive() {
+				c.mu.Unlock()
+				return nil, fmt.Errorf("codex turn/steer: %w", err)
+			}
+			if c.state == "active" {
+				curTurn := c.activeTurnID
+				res := c.enqueueMessage(text, clientMsgID, curTurn)
+				msgID := c.queue[len(c.queue)-1].turnID
+				c.mu.Unlock()
+
+				msg := c.buf.upsertMessage(msgID, "user", text, curTurn, clientMsgID, "", false)
+				c.emit("conversation.updated", map[string]any{"sessionId": c.id, "sequence": msg.Sequence})
+				c.emit("session.updated", map[string]any{"sessionId": c.id})
+				return res, nil
+			}
+			c.mu.Unlock()
+		}
+	} else {
+		c.mu.Unlock()
+	}
+
+	params := c.turnStartParams(text)
 	var res struct {
 		Turn struct {
 			ID     string `json:"id"`
@@ -332,13 +426,15 @@ func (c *codexController) SendMessage(ctx context.Context, text, clientMsgID str
 
 	c.mu.Lock()
 	c.state = "active"
+	c.interrupted = false
 	c.activeTurnID = res.Turn.ID
 	c.lastActivity = time.Now().UTC()
 	c.mu.Unlock()
 
 	// Record user message immediately with clientMsgID so the drawer reconciles
 	// its optimistic bubble smoothly.
-	msg := c.buf.upsertMessage("user-"+res.Turn.ID, "user", text, res.Turn.ID, clientMsgID, "", false)
+	msgID := fmt.Sprintf("user-%s-%d", res.Turn.ID, c.msgSeq.Add(1))
+	msg := c.buf.upsertMessage(msgID, "user", text, res.Turn.ID, clientMsgID, "", false)
 	c.emit("conversation.updated", map[string]any{
 		"sessionId": c.id,
 		"sequence":  msg.Sequence,
@@ -351,8 +447,62 @@ func (c *codexController) SendMessage(ctx context.Context, text, clientMsgID str
 	}, nil
 }
 
+func (c *codexController) startQueuedTurn(first queuedPrompt) {
+	cur := first
+	for {
+		params := c.turnStartParams(cur.text)
+		var res struct {
+			Turn struct {
+				ID     string `json:"id"`
+				Status string `json:"status"`
+			} `json:"turn"`
+		}
+		err := c.rpc.Call(context.Background(), "turn/start", params, &res)
+		if err == nil {
+			c.mu.Lock()
+			c.state = "active"
+			c.activeTurnID = res.Turn.ID
+			c.lastActivity = time.Now().UTC()
+			c.mu.Unlock()
+			c.emit("session.updated", map[string]any{"sessionId": c.id})
+			return
+		}
+
+		c.buf.upsertActivity("err-"+cur.turnID, "tool", "failed", fmt.Sprintf("Turn error: %v", err), nil, cur.turnID, "")
+		c.mu.Lock()
+		if c.state == "exited" || !c.rpc.Alive() {
+			c.state = "exited"
+			c.activeTurnID = ""
+			c.queue = nil
+			c.interrupted = false
+			c.mu.Unlock()
+			c.emit("conversation.updated", map[string]any{"sessionId": c.id})
+			c.emit("session.updated", map[string]any{"sessionId": c.id})
+			return
+		}
+		if len(c.queue) == 0 || c.interrupted {
+			c.interrupted = false
+			c.queue = nil
+			c.state = "ready"
+			c.activeTurnID = ""
+			c.lastActivity = time.Now().UTC()
+			c.mu.Unlock()
+			c.emit("conversation.updated", map[string]any{"sessionId": c.id})
+			c.emit("session.updated", map[string]any{"sessionId": c.id})
+			return
+		}
+		next := c.queue[0]
+		c.queue = c.queue[1:]
+		c.mu.Unlock()
+		c.emit("conversation.updated", map[string]any{"sessionId": c.id})
+		cur = next
+	}
+}
+
 func (c *codexController) Interrupt(ctx context.Context) error {
 	c.mu.Lock()
+	c.interrupted = true
+	c.queue = nil
 	turnID := c.activeTurnID
 	c.mu.Unlock()
 	if turnID == "" {
@@ -484,12 +634,26 @@ func (c *codexController) handleNotify(method string, params json.RawMessage) {
 		_ = json.Unmarshal(params, &p)
 		c.buf.finishStreaming(p.Turn.ID)
 		c.mu.Lock()
-		c.state = "ready"
-		c.activeTurnID = ""
-		c.lastActivity = now
+		var next *queuedPrompt
+		if len(c.queue) > 0 && !c.interrupted {
+			q := c.queue[0]
+			c.queue = c.queue[1:]
+			next = &q
+			c.activeTurnID = ""
+			c.lastActivity = now
+		} else {
+			c.interrupted = false
+			c.queue = nil
+			c.state = "ready"
+			c.activeTurnID = ""
+			c.lastActivity = now
+		}
 		c.mu.Unlock()
 		c.emit("conversation.updated", map[string]any{"sessionId": c.id})
 		c.emit("session.updated", map[string]any{"sessionId": c.id})
+		if next != nil {
+			go c.startQueuedTurn(*next)
+		}
 	}
 }
 
@@ -519,6 +683,8 @@ func (c *codexController) handleExit(_ error) {
 	c.mu.Lock()
 	c.state = "exited"
 	c.activeTurnID = ""
+	c.queue = nil
+	c.interrupted = false
 	c.mu.Unlock()
 	c.emit("session.updated", map[string]any{"sessionId": c.id})
 }
