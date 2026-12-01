@@ -423,7 +423,7 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 		IntervalSeconds: int(s.cfg.GitHubSyncInterval / time.Second),
 	}
 	s.mu.RUnlock()
-	writeJSON(w, http.StatusOK, out)
+	writeJSONConditional(w, r, out)
 }
 
 func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {

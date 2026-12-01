@@ -600,7 +600,7 @@ func (s *Server) handleConversation(w http.ResponseWriter, r *http.Request) {
 		s.writeAOError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, conv)
+	writeJSONConditional(w, r, conv)
 }
 
 func newUUID() string {

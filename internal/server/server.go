@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -306,11 +307,12 @@ func (s *Server) Handler() http.Handler {
 	})
 	mux.Handle("/", s.staticHandler())
 
-	return s.securityMiddleware(mux)
+	return s.securityMiddleware(compressMiddleware(mux))
 }
 
 func (s *Server) staticHandler() http.Handler {
 	files := http.FileServerFS(s.web)
+	etags := computeStaticETags(s.web)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Method not allowed.")
@@ -321,9 +323,19 @@ func (s *Server) staticHandler() http.Handler {
 			return
 		}
 		w.Header().Set("Cache-Control", "no-cache")
+		addVary(w.Header(), "Accept-Encoding")
 		w.Header().Set("Content-Security-Policy",
 			"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "+
 				"object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+		key := ""
+		if r.URL.Path == "/" {
+			key = "index.html"
+		} else if !strings.HasSuffix(r.URL.Path, "/index.html") {
+			key = strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+		}
+		if etag, ok := etags[key]; ok {
+			w.Header().Set("ETag", etag)
+		}
 		files.ServeHTTP(w, r)
 	})
 }
