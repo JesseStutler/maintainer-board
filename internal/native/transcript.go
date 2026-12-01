@@ -75,6 +75,15 @@ func (b *convBuffer) upsertMessage(id, role, text, turnID, clientMsgID, createdA
 	return m
 }
 
+func (b *convBuffer) markSteered(id string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if idx, ok := b.msgIndex[id]; ok {
+		b.messages[idx].Steered = true
+		b.messages[idx].Revision++
+	}
+}
+
 func (b *convBuffer) appendMessageDelta(id, role, delta, turnID string) ao.Message {
 	b.mu.Lock()
 	defer b.mu.Unlock()

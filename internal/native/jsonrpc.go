@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"maintainer-board/internal/ao"
 )
 
 // rpcError represents a JSON-RPC 2.0 error object returned by an agent server.
@@ -52,6 +54,23 @@ type queuedPrompt struct {
 	turnID      string
 	text        string
 	clientMsgID string
+	createdAt   string
+}
+
+func queuedSnapshots(q []queuedPrompt) []ao.QueuedMessage {
+	if len(q) == 0 {
+		return nil
+	}
+	out := make([]ao.QueuedMessage, len(q))
+	for i, item := range q {
+		out[i] = ao.QueuedMessage{
+			ID:              item.turnID,
+			Text:            item.text,
+			ClientMessageID: item.clientMsgID,
+			CreatedAt:       item.createdAt,
+		}
+	}
+	return out
 }
 
 // rpcConn manages one newline-delimited JSON-RPC 2.0 subprocess over stdio.

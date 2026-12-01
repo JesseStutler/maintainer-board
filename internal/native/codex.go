@@ -267,7 +267,12 @@ func (c *codexController) State() (string, time.Time) {
 }
 
 func (c *codexController) Conversation(title string, q ao.ConversationQuery) *ao.Conversation {
-	return c.buf.snapshot(c.id, "codex", "native", title, q)
+	conv := c.buf.snapshot(c.id, "codex", "native", title, q)
+	c.mu.Lock()
+	queued := queuedSnapshots(c.queue)
+	c.mu.Unlock()
+	conv.QueuedMessages = queued
+	return conv
 }
 
 func (c *codexController) Models() *ao.ConversationModels {
@@ -328,9 +333,15 @@ func (c *codexController) turnStartParams(text string) map[string]any {
 }
 
 func (c *codexController) enqueueMessage(text, clientMsgID, activeTurnID string) *ao.SendResult {
+	now := time.Now().UTC()
 	msgID := fmt.Sprintf("user-queued-%d", c.msgSeq.Add(1))
-	c.queue = append(c.queue, queuedPrompt{turnID: msgID, text: text, clientMsgID: clientMsgID})
-	c.lastActivity = time.Now().UTC()
+	c.queue = append(c.queue, queuedPrompt{
+		turnID:      msgID,
+		text:        text,
+		clientMsgID: clientMsgID,
+		createdAt:   now.Format(time.RFC3339Nano),
+	})
+	c.lastActivity = now
 	return &ao.SendResult{
 		TurnID: activeTurnID,
 		State:  "queued",
@@ -348,11 +359,9 @@ func (c *codexController) SendMessage(ctx context.Context, text, clientMsgID str
 		if activeTurnID == "" {
 			// A queued follow-up turn is in the middle of starting; append behind it.
 			res := c.enqueueMessage(text, clientMsgID, "")
-			msgID := c.queue[len(c.queue)-1].turnID
 			c.mu.Unlock()
 
-			msg := c.buf.upsertMessage(msgID, "user", text, "", clientMsgID, "", false)
-			c.emit("conversation.updated", map[string]any{"sessionId": c.id, "sequence": msg.Sequence})
+			c.emit("conversation.updated", map[string]any{"sessionId": c.id})
 			c.emit("session.updated", map[string]any{"sessionId": c.id})
 			return res, nil
 		}
@@ -381,11 +390,12 @@ func (c *codexController) SendMessage(ctx context.Context, text, clientMsgID str
 
 			msgID := fmt.Sprintf("user-steer-%d", c.msgSeq.Add(1))
 			msg := c.buf.upsertMessage(msgID, "user", text, turnID, clientMsgID, "", false)
+			c.buf.markSteered(msgID)
 			c.emit("conversation.updated", map[string]any{"sessionId": c.id, "sequence": msg.Sequence})
 			c.emit("session.updated", map[string]any{"sessionId": c.id})
 			return &ao.SendResult{
 				TurnID: turnID,
-				State:  "active",
+				State:  "steered",
 			}, nil
 		} else {
 			// If the active turn cannot be steered (e.g., /compact or /review),
@@ -399,11 +409,9 @@ func (c *codexController) SendMessage(ctx context.Context, text, clientMsgID str
 			if c.state == "active" {
 				curTurn := c.activeTurnID
 				res := c.enqueueMessage(text, clientMsgID, curTurn)
-				msgID := c.queue[len(c.queue)-1].turnID
 				c.mu.Unlock()
 
-				msg := c.buf.upsertMessage(msgID, "user", text, curTurn, clientMsgID, "", false)
-				c.emit("conversation.updated", map[string]any{"sessionId": c.id, "sequence": msg.Sequence})
+				c.emit("conversation.updated", map[string]any{"sessionId": c.id})
 				c.emit("session.updated", map[string]any{"sessionId": c.id})
 				return res, nil
 			}
@@ -464,6 +472,8 @@ func (c *codexController) startQueuedTurn(first queuedPrompt) {
 			c.activeTurnID = res.Turn.ID
 			c.lastActivity = time.Now().UTC()
 			c.mu.Unlock()
+			msg := c.buf.upsertMessage(cur.turnID, "user", cur.text, res.Turn.ID, cur.clientMsgID, cur.createdAt, false)
+			c.emit("conversation.updated", map[string]any{"sessionId": c.id, "sequence": msg.Sequence})
 			c.emit("session.updated", map[string]any{"sessionId": c.id})
 			return
 		}

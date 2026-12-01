@@ -135,8 +135,16 @@ type Message struct {
 	Origin    string `json:"origin,omitempty"`
 	Text      string `json:"text"`
 	Streaming bool   `json:"streaming"`
+	Steered   bool   `json:"steered,omitempty"`
 	TurnID    string `json:"turnId,omitempty"`
 	// ClientMessageID echoes the idempotency key the sender supplied.
+	ClientMessageID string `json:"clientMessageId,omitempty"`
+	CreatedAt       string `json:"createdAt"`
+}
+
+type QueuedMessage struct {
+	ID              string `json:"id"`
+	Text            string `json:"text"`
 	ClientMessageID string `json:"clientMessageId,omitempty"`
 	CreatedAt       string `json:"createdAt"`
 }
@@ -165,6 +173,7 @@ type Conversation struct {
 	HasMoreBefore  bool                   `json:"hasMoreBefore"`
 	Messages       []Message              `json:"messages"`
 	Activities     []ConversationActivity `json:"activities"`
+	QueuedMessages []QueuedMessage        `json:"queuedMessages,omitempty"`
 }
 
 type ConversationQuery struct {

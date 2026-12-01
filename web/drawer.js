@@ -410,13 +410,15 @@ function build(card) {
       e.preventDefault();
       sendMessage();
     });
-    els.send = h('button', { class: 'btn btn-primary btn-sm', type: 'button', title: 'Send (Enter)', onClick: sendMessage }, icon('send', 13), h('span', null, 'Send'));
+    els.sendLabel = h('span', null, 'Send');
+    els.send = h('button', { class: 'btn btn-primary btn-sm', type: 'button', title: 'Send (Enter)', onClick: sendMessage }, icon('send', 13), els.sendLabel);
     els.stop = h(
       'button',
       { class: 'btn btn-sm btn-danger', type: 'button', hidden: true, title: 'Interrupt the running turn', onClick: (e) => withBusy(e.currentTarget, interrupt, null, 'Stopping...') },
       icon('stop', 13),
       h('span', null, 'Stop'),
     );
+    els.queuedDock = h('div', { class: 'queued-dock', hidden: true, role: 'status', 'aria-live': 'polite' });
     els.composerHint = h('span', { class: 'hint composer-hint' }, 'Enter to send, Ctrl+Enter for newline');
     // Model, effort and approval mode of the next turn; filled by loadSessionModels().
     els.model = h('select', { class: 'select select-sm', 'aria-label': 'Model', title: 'Model for the next turn of this session', disabled: true }, h('option', { value: '' }, 'Model'));
@@ -446,6 +448,7 @@ function build(card) {
         h(
           'div',
           { class: 'composer' },
+          els.queuedDock,
           h('div', { class: 'composer-box' }, els.composerInput, h('div', { class: 'composer-actions' }, els.modelPicker, els.composerHint, h('span', { class: 'spacer' }), els.stop, els.send)),
         ),
       ),
@@ -2069,10 +2072,21 @@ function updateComposer() {
   if (!card) return;
   const { els } = ctx;
   const sendable = canSend(card);
-  const harness = card.session ? harnessLabel(card.session.harness) : 'the agent';
+  const active = isSessionActive(card) || Boolean(ctx.chat && ctx.chat.streaming);
+  const harnessKey = card.session ? card.session.harness : '';
+  const harness = card.session ? harnessLabel(harnessKey) : 'the agent';
+  const steerMode = active && isNativeRuntime() && harnessKey === 'codex';
+  const queueMode = active && !steerMode;
+
   els.composerInput.disabled = !sendable;
   if (sendable) {
-    els.composerInput.placeholder = `Message ${harness}`;
+    if (steerMode) {
+      els.composerInput.placeholder = `Steer ${harness} mid-turn (does not interrupt)...`;
+    } else if (queueMode) {
+      els.composerInput.placeholder = `Queue next message for ${harness} (runs after current turn)...`;
+    } else {
+      els.composerInput.placeholder = `Message ${harness}`;
+    }
   } else if (card.session && card.session.needsResume) {
     els.composerInput.placeholder = 'Resume the session to send messages';
   } else if (card.session && card.session.isTerminated) {
@@ -2080,14 +2094,26 @@ function updateComposer() {
   } else {
     els.composerInput.placeholder = 'The session is unavailable';
   }
+  if (!ctx.sending && els.sendLabel) {
+    if (steerMode) {
+      els.sendLabel.textContent = 'Steer';
+      els.send.title = 'Add guidance to the running Codex turn without interrupting (Enter)';
+    } else if (queueMode) {
+      els.sendLabel.textContent = 'Queue';
+      els.send.title = 'Queue follow-up for after the current turn finishes (Enter)';
+    } else {
+      els.sendLabel.textContent = 'Send';
+      els.send.title = 'Send (Enter)';
+    }
+  }
   els.send.disabled = !sendable || ctx.sending || els.composerInput.value.trim() === '';
-  els.stop.hidden = !isSessionActive(card);
-  const workingHint = isNativeRuntime()
-    ? (card.session && card.session.harness === 'codex'
-      ? `${harness} is working. Send to steer the current turn.`
-      : `${harness} is working. New messages are queued for the next turn.`)
-    : `${harness} is working. New messages are queued by AO.`;
-  els.composerHint.textContent = isSessionActive(card) ? workingHint : 'Enter to send, Ctrl+Enter for newline';
+  els.stop.hidden = !active;
+  const workingHint = steerMode
+    ? `${harness} is working \u00b7 Enter steers current turn without interrupting`
+    : (isNativeRuntime()
+      ? `${harness} is working \u00b7 Enter queues follow-up after this turn`
+      : `${harness} is working \u00b7 New messages are queued by AO`);
+  els.composerHint.textContent = active ? workingHint : 'Enter to send, Ctrl+Enter for newline';
 }
 
 // Chat
@@ -2099,6 +2125,8 @@ function startChat(sessionId) {
     nodes: new Map(),
     expanded: new Set(),
     pending: [],
+    queued: [],
+    queuedSig: '',
     hasMoreBefore: false,
     olderLoaded: false,
     loadedOnce: false,
@@ -2128,7 +2156,7 @@ function schedulePoll() {
   if (!chat || chat.stopped) return;
   clearTimeout(chat.timer);
   const card = cardById(ctx.cardId);
-  const fast = isSessionActive(card) || chat.streaming || chat.pending.length > 0 || Boolean(chat.awaiting);
+  const fast = isSessionActive(card) || chat.streaming || chat.pending.length > 0 || chat.queued.length > 0 || Boolean(chat.awaiting);
   let delay = fast ? POLL_ACTIVE_MS : POLL_IDLE_MS;
   if (document.hidden) delay = POLL_HIDDEN_MS;
   chat.timer = setTimeout(pollChat, delay);
@@ -2151,6 +2179,7 @@ async function pollChat() {
   }
   chat.loadedOnce = true;
   renderChat();
+  updateComposer();
   schedulePoll();
 }
 
@@ -2171,9 +2200,14 @@ function mergeConversation(chat, conv, older) {
     }
     if (!chat.olderLoaded) chat.hasMoreBefore = Boolean(conv.hasMoreBefore);
     chat.streaming = (conv.messages || []).some((m) => m.streaming);
+    chat.queued = Array.isArray(conv.queuedMessages) ? conv.queuedMessages : [];
     const now = Date.now();
     chat.pending = chat.pending.filter((p) => {
       if (now - p.at > 90000) return false;
+      const inQueued = chat.queued.some(
+        (q) => (q.clientMessageId && q.clientMessageId === p.id) || (q.text || '').trim() === p.text,
+      );
+      if (inQueued) return false;
       return !(conv.messages || []).some(
         (m) => m.role === 'user' && (m.clientMessageId === p.id || ((m.text || '').trim() === p.text && Date.parse(m.createdAt) >= p.at - 10000)),
       );
@@ -2241,12 +2275,15 @@ function renderMessage(message, card, chat) {
   }
   return h(
     'div',
-    { class: ['msg', `msg-${message.role}`, message.streaming && 'msg-streaming'] },
+    { class: ['msg', `msg-${message.role}`, message.streaming && 'msg-streaming', message.steered && 'msg-steered'] },
     h(
       'div',
       { class: 'msg-head' },
       message.role === 'assistant' ? brandIcon(card && card.session ? card.session.harness : '', 14) : null,
       h('span', { class: 'msg-role' }, roleLabel(message, card)),
+      message.steered
+        ? h('span', { class: 'msg-badge msg-badge-steered', title: 'Injected into the running turn without interrupting it' }, 'Steered \u00b7 mid-turn')
+        : null,
       h('time', { title: new Date(message.createdAt).toLocaleString() }, fmtClock(message.createdAt)),
     ),
     body,
@@ -2330,7 +2367,41 @@ function itemKey(item, chat) {
     const exp = chat && chat.expanded.has(`act:${item.id}`) ? 1 : 0;
     return `a|${item.revision}|${item.status}|${item.summary}|${outLen}|${exp}`;
   }
-  return `m|${item.revision}|${(item.text || '').length}|${item.streaming}`;
+  return `m|${item.revision}|${(item.text || '').length}|${item.streaming}|${item.steered ? 1 : 0}`;
+}
+
+function renderQueuedDock(chat, els) {
+  if (!els.queuedDock) return;
+  const queued = chat.queued || [];
+  const sig = queued.map((q) => `${q.id}|${q.text}`).join('\n');
+  if (sig === chat.queuedSig) return;
+  chat.queuedSig = sig;
+  if (queued.length === 0) {
+    els.queuedDock.hidden = true;
+    els.queuedDock.replaceChildren();
+    return;
+  }
+  els.queuedDock.hidden = false;
+  els.queuedDock.replaceChildren(
+    h(
+      'div',
+      { class: 'queued-dock-head' },
+      h('span', { class: 'queued-dock-badge' }, icon('clock', 12), h('span', null, `Queued (${queued.length})`)),
+      h('span', { class: 'queued-dock-note' }, 'Will send automatically after current turn finishes \u00b7 current output is not interrupted'),
+    ),
+    h(
+      'div',
+      { class: 'queued-dock-list' },
+      ...queued.map((q, idx) =>
+        h(
+          'div',
+          { class: 'queued-dock-item' },
+          h('span', { class: 'queued-dock-idx mono' }, `#${idx + 1}`),
+          h('span', { class: 'queued-dock-text', title: q.text }, q.text),
+        ),
+      ),
+    ),
+  );
 }
 
 function renderChat(keepScroll = false) {
@@ -2370,11 +2441,25 @@ function renderChat(keepScroll = false) {
 
   for (const p of chat.pending) {
     const id = `pending:${p.id}`;
+    const pKey = `${id}|${p.steered ? 1 : 0}|${p.mode || ''}`;
     let entry = chat.nodes.get(id);
-    if (!entry) {
+    if (!entry || entry.key !== pKey) {
+      const statusText = p.steered ? null : (p.mode === 'steer' ? 'Steering...' : (p.mode === 'queue' ? 'Queueing...' : 'Sending'));
       entry = {
-        key: id,
-        el: h('div', { class: 'msg msg-user msg-pending' }, h('div', { class: 'msg-head' }, h('span', { class: 'msg-role' }, 'You'), h('span', null, 'Sending')), h('div', { class: 'msg-body' }, renderMarkdown(p.text))),
+        key: pKey,
+        el: h(
+          'div',
+          { class: ['msg', 'msg-user', p.steered ? 'msg-steered' : 'msg-pending'] },
+          h(
+            'div',
+            { class: 'msg-head' },
+            h('span', { class: 'msg-role' }, 'You'),
+            p.steered
+              ? h('span', { class: 'msg-badge msg-badge-steered', title: 'Injected into the running turn without interrupting it' }, 'Steered \u00b7 mid-turn')
+              : h('span', null, statusText),
+          ),
+          h('div', { class: 'msg-body' }, renderMarkdown(p.text)),
+        ),
       };
       chat.nodes.set(id, entry);
     }
@@ -2388,8 +2473,10 @@ function renderChat(keepScroll = false) {
     desired.push(stateNode(chat, 'state:tail', `error:${chat.error.message}`, h('div', { class: 'activity is-failed' }, icon('x-circle', 12), h('span', { class: 'label' }, `Conversation refresh failed: ${chat.error.message}`))));
   } else {
     const busy = chatBusy(card, chat, items);
-    if (busy) desired.push(stateNode(chat, 'state:tail', `busy:${busy.label}|${busy.detail}|${busy.stoppable}`, thinkingBubble(card, busy, chat.busySince)));
+    if (busy) desired.push(stateNode(chat, 'state:tail', `busy:${busy.label}|${busy.detail}|${busy.stoppable}|${busy.queuedCount || 0}`, thinkingBubble(card, busy, chat.busySince)));
   }
+
+  renderQueuedDock(chat, els);
 
   let cursor = scroller.firstChild;
   for (const node of desired) {
@@ -2453,9 +2540,14 @@ function chatBusy(card, chat, items) {
         }
       }
     }
-    busy = { label: chat.streaming ? `${harness} is writing a reply...` : `${harness} is thinking...`, detail, stoppable: active };
+    busy = {
+      label: chat.streaming ? `${harness} is writing a reply...` : `${harness} is thinking...`,
+      detail,
+      stoppable: active,
+      queuedCount: (chat.queued || []).length,
+    };
   } else if (chat.awaiting || chat.pending.length > 0) {
-    busy = { label: `Waiting for ${harness} to start...`, detail: '', stoppable: false };
+    busy = { label: `Waiting for ${harness} to start...`, detail: '', stoppable: false, queuedCount: (chat.queued || []).length };
   }
   if (!busy) chat.busySince = 0;
   else if (!chat.busySince) chat.busySince = Date.now();
@@ -2478,6 +2570,7 @@ function thinkingBubble(card, busy, since) {
       thinkingDots(),
       h('span', { class: 'thinking-label' }, busy.label),
       busy.detail ? h('span', { class: 'thinking-detail', title: busy.detail }, busy.detail) : null,
+      busy.queuedCount > 0 ? h('span', { class: 'thinking-queued', title: 'Follow-up prompt queued for after this turn' }, `${busy.queuedCount} queued`) : null,
       busy.stoppable
         ? h(
             'button',
@@ -2504,22 +2597,37 @@ async function sendMessage() {
   const text = els.composerInput.value.trim();
   const card = cardById(ctx.cardId);
   if (!text || !card || !canSend(card)) return;
-  const pending = { id: uuid(), text, at: Date.now() };
+  const activeTurn = isSessionActive(card) || Boolean(chat.streaming);
+  const harnessKey = card.session ? card.session.harness : '';
+  const mode = activeTurn ? (isNativeRuntime() && harnessKey === 'codex' ? 'steer' : 'queue') : 'send';
+  const pending = { id: uuid(), text, at: Date.now(), mode, steered: false };
   chat.pending.push(pending);
   els.composerInput.value = '';
   sessionStorageSet(ctx.sessionId, '');
   autoGrow(els.composerInput);
   ctx.sending = true;
-  const restoreSend = setButtonBusy(els.send, 'Sending...');
+  const busyText = mode === 'steer' ? 'Steering...' : (mode === 'queue' ? 'Queueing...' : 'Sending...');
+  const restoreSend = setButtonBusy(els.send, busyText);
   // The reply is awaited from here on: the conversation shows the agent
   // at work until its turn is over.
-  chat.awaiting = { at: Date.now(), sequence: latestSequence(chat.items.values()), started: false };
+  chat.awaiting = { at: Date.now(), sequence: latestSequence(chat.items.values()), started: activeTurn };
   updateComposer();
   renderChat(true);
   scrollChatToEnd(false);
   const active = ctx;
   try {
-    await api.post(sessionPath(chat.sessionId, '/messages'), { text, clientMessageId: pending.id });
+    const res = await api.post(sessionPath(chat.sessionId, '/messages'), { text, clientMessageId: pending.id });
+    if (ctx === active && res) {
+      if (res.state === 'queued') {
+        chat.pending = chat.pending.filter((p) => p !== pending);
+        chat.queued = [
+          ...(chat.queued || []),
+          { id: res.turnId || pending.id, text, clientMessageId: pending.id, createdAt: new Date(pending.at).toISOString() },
+        ];
+      } else if (res.state === 'steered') {
+        pending.steered = true;
+      }
+    }
   } catch (err) {
     chat.awaiting = null;
     chat.pending = chat.pending.filter((p) => p !== pending);

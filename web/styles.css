@@ -3295,6 +3295,28 @@ details.section[open] > summary .icon {
   background: var(--user-msg-bg);
 }
 
+.msg-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.msg-badge-steered {
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  background: var(--accent-subtle);
+  color: var(--accent);
+}
+
+.msg-steered .msg-body {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--user-msg-border));
+}
+
 .msg-pending {
   opacity: 0.6;
 }
@@ -3430,6 +3452,17 @@ details.section[open] > summary .icon {
   white-space: nowrap;
 }
 
+.thinking-queued {
+  flex: none;
+  padding: 1px 8px;
+  border: 1px solid color-mix(in srgb, var(--warning-text) 40%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--warning-text) 12%, transparent);
+  color: var(--warning-text);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
 .thinking-stop {
   margin-left: auto;
   height: 24px;
@@ -3456,6 +3489,72 @@ details.section[open] > summary .icon {
   padding: 12px 18px 14px;
   border-top: 1px solid var(--border-muted);
   background: var(--surface);
+}
+
+.queued-dock {
+  margin-bottom: 10px;
+  padding: 8px 11px;
+  border: 1px solid color-mix(in srgb, var(--warning-text) 35%, var(--border));
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--warning-text) 7%, var(--bg));
+}
+
+.queued-dock-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.queued-dock-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--warning-text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.queued-dock-note {
+  color: var(--text-subtle);
+  font-size: 11.5px;
+}
+
+.queued-dock-list {
+  display: grid;
+  gap: 5px;
+  max-height: 112px;
+  overflow-y: auto;
+}
+
+.queued-dock-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 5px 8px;
+  border: 1px solid var(--border-muted);
+  border-radius: calc(var(--radius) - 2px);
+  background: var(--surface);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.queued-dock-idx {
+  flex: none;
+  color: var(--warning-text);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.queued-dock-text {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  word-break: break-word;
 }
 
 .composer-box {

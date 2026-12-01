@@ -606,16 +606,25 @@ func TestCopilotQueuesMessagesWhileActiveAndClearsOnInterrupt(t *testing.T) {
 		t.Fatalf("third SendMessage = %+v, %v", r3, err)
 	}
 
-	// All three user messages should already be visible in Conversation.
+	// While Turn 1 is still active, queued prompts stay in QueuedMessages rather
+	// than interleaving mid-turn in Messages.
 	conv := ctrl.Conversation("Copilot", ao.ConversationQuery{})
-	if len(conv.Messages) != 3 || conv.Messages[1].ClientMessageID != "c2" || conv.Messages[2].ClientMessageID != "c3" {
-		t.Fatalf("unexpected conversation messages: %+v", conv.Messages)
+	if len(conv.Messages) != 1 || conv.Messages[0].ClientMessageID != "c1" {
+		t.Fatalf("unexpected active messages: %+v", conv.Messages)
+	}
+	if len(conv.QueuedMessages) != 2 || conv.QueuedMessages[0].ClientMessageID != "c2" || conv.QueuedMessages[1].ClientMessageID != "c3" {
+		t.Fatalf("unexpected queued messages: %+v", conv.QueuedMessages)
 	}
 
-	// Release Turn 1 -> Turn 2 should run automatically in FIFO order.
+	// Release Turn 1 -> Turn 2 should run automatically in FIFO order and move
+	// from QueuedMessages into Messages.
 	release <- struct{}{}
 	if got := <-started; got != "second" {
 		t.Fatalf("started[1] = %q, want second", got)
+	}
+	conv = ctrl.Conversation("Copilot", ao.ConversationQuery{})
+	if len(conv.Messages) != 2 || conv.Messages[1].ClientMessageID != "c2" || len(conv.QueuedMessages) != 1 || conv.QueuedMessages[0].ClientMessageID != "c3" {
+		t.Fatalf("unexpected mid-drain state: msgs=%+v queued=%+v", conv.Messages, conv.QueuedMessages)
 	}
 	release <- struct{}{}
 	if got := <-started; got != "third" {
@@ -632,6 +641,10 @@ func TestCopilotQueuesMessagesWhileActiveAndClearsOnInterrupt(t *testing.T) {
 	}
 	if st, _ := ctrl.State(); st != "ready" {
 		t.Fatalf("expected ready after draining queue, got %q", st)
+	}
+	conv = ctrl.Conversation("Copilot", ao.ConversationQuery{})
+	if len(conv.Messages) != 3 || len(conv.QueuedMessages) != 0 {
+		t.Fatalf("after drain: msgs=%+v queued=%+v", conv.Messages, conv.QueuedMessages)
 	}
 	if maxConcurrent.Load() != 1 {
 		t.Fatalf("max concurrent session/prompt calls = %d, want 1", maxConcurrent.Load())
@@ -724,9 +737,10 @@ func TestCodexSteersActiveTurnAndFallsBackToQueue(t *testing.T) {
 		t.Fatalf("first SendMessage = %+v, %v", r1, err)
 	}
 
-	// Mid-turn follow-up should invoke native turn/steer and preserve initial user msg.
+	// Mid-turn follow-up should invoke native turn/steer, mark the message as
+	// steered, and preserve the initial user message.
 	r2, err := ctrl.SendMessage(ctx, "steer supplement", "m2")
-	if err != nil || r2.TurnID != "turn-1" || r2.State != "active" {
+	if err != nil || r2.TurnID != "turn-1" || r2.State != "steered" {
 		t.Fatalf("steer SendMessage = %+v, %v", r2, err)
 	}
 	mu.Lock()
@@ -744,14 +758,18 @@ func TestCodexSteersActiveTurnAndFallsBackToQueue(t *testing.T) {
 	}
 
 	conv := ctrl.Conversation("Codex", ao.ConversationQuery{})
-	if len(conv.Messages) != 3 ||
+	if len(conv.Messages) != 2 ||
 		conv.Messages[0].Text != "initial prompt" ||
 		conv.Messages[1].Text != "steer supplement" ||
-		conv.Messages[2].Text != "queued after compact" {
+		!conv.Messages[1].Steered {
 		t.Fatalf("unexpected conversation messages: %+v", conv.Messages)
 	}
+	if len(conv.QueuedMessages) != 1 || conv.QueuedMessages[0].Text != "queued after compact" {
+		t.Fatalf("unexpected queued messages: %+v", conv.QueuedMessages)
+	}
 
-	// Simulate turn/completed -> queued prompt starts via turn/start automatically.
+	// Simulate turn/completed -> queued prompt starts via turn/start automatically
+	// and moves from QueuedMessages into Messages.
 	ctrl.handleNotify("turn/completed", json.RawMessage(`{"turn":{"id":"turn-1"}}`))
 	select {
 	case txt := <-queuedStarted:
@@ -761,9 +779,20 @@ func TestCodexSteersActiveTurnAndFallsBackToQueue(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for queued Codex turn to start")
 	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		conv = ctrl.Conversation("Codex", ao.ConversationQuery{})
+		if len(conv.Messages) == 3 && len(conv.QueuedMessages) == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(conv.Messages) != 3 || conv.Messages[2].Text != "queued after compact" || len(conv.QueuedMessages) != 0 {
+		t.Fatalf("after queued turn start: msgs=%+v queued=%+v", conv.Messages, conv.QueuedMessages)
+	}
 
 	// Wait for activeTurnID to become turn-2, then finish turn-2 cleanly.
-	deadline := time.Now().Add(2 * time.Second)
+	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		ctrl.mu.Lock()
 		tid := ctrl.activeTurnID

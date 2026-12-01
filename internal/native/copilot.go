@@ -252,7 +252,12 @@ func (c *copilotController) State() (string, time.Time) {
 }
 
 func (c *copilotController) Conversation(title string, q ao.ConversationQuery) *ao.Conversation {
-	return c.buf.snapshot(c.id, "copilot", "native", title, q)
+	conv := c.buf.snapshot(c.id, "copilot", "native", title, q)
+	c.mu.Lock()
+	queued := queuedSnapshots(c.queue)
+	c.mu.Unlock()
+	conv.QueuedMessages = queued
+	return conv
 }
 
 func (c *copilotController) Models() *ao.ConversationModels {
@@ -305,7 +310,13 @@ func (c *copilotController) UpdateSettings(s ao.ConversationTurnSettings) ao.Con
 
 func (c *copilotController) SendMessage(_ context.Context, text, clientMsgID string) (*ao.SendResult, error) {
 	turnID := fmt.Sprintf("turn-%d", c.turnSeq.Add(1))
-	item := queuedPrompt{turnID: turnID, text: text, clientMsgID: clientMsgID}
+	now := time.Now().UTC()
+	item := queuedPrompt{
+		turnID:      turnID,
+		text:        text,
+		clientMsgID: clientMsgID,
+		createdAt:   now.Format(time.RFC3339Nano),
+	}
 
 	c.mu.Lock()
 	if c.state == "exited" || !c.rpc.Alive() {
@@ -314,11 +325,10 @@ func (c *copilotController) SendMessage(_ context.Context, text, clientMsgID str
 	}
 	if c.state == "active" {
 		c.queue = append(c.queue, item)
-		c.lastActivity = time.Now().UTC()
+		c.lastActivity = now
 		c.mu.Unlock()
 
-		msg := c.buf.upsertMessage("user-"+turnID, "user", text, turnID, clientMsgID, "", false)
-		c.emit("conversation.updated", map[string]any{"sessionId": c.id, "sequence": msg.Sequence})
+		c.emit("conversation.updated", map[string]any{"sessionId": c.id})
 		c.emit("session.updated", map[string]any{"sessionId": c.id})
 		return &ao.SendResult{
 			TurnID: turnID,
@@ -329,10 +339,10 @@ func (c *copilotController) SendMessage(_ context.Context, text, clientMsgID str
 	c.interrupted = false
 	c.activeTurnID = turnID
 	c.streamMsgID = "assistant-" + turnID
-	c.lastActivity = time.Now().UTC()
+	c.lastActivity = now
 	c.mu.Unlock()
 
-	msg := c.buf.upsertMessage("user-"+turnID, "user", text, turnID, clientMsgID, "", false)
+	msg := c.buf.upsertMessage("user-"+turnID, "user", text, turnID, clientMsgID, item.createdAt, false)
 	c.emit("conversation.updated", map[string]any{"sessionId": c.id, "sequence": msg.Sequence})
 	c.emit("session.updated", map[string]any{"sessionId": c.id})
 
@@ -392,7 +402,10 @@ func (c *copilotController) runTurnLoop(cur queuedPrompt) {
 		c.lastActivity = time.Now().UTC()
 		c.mu.Unlock()
 
-		c.emit("conversation.updated", map[string]any{"sessionId": c.id})
+		// Record the dequeued prompt now so it lands cleanly after the previous
+		// turn's reply instead of mid-stream.
+		msg := c.buf.upsertMessage("user-"+next.turnID, "user", next.text, next.turnID, next.clientMsgID, next.createdAt, false)
+		c.emit("conversation.updated", map[string]any{"sessionId": c.id, "sequence": msg.Sequence})
 		c.emit("session.updated", map[string]any{"sessionId": c.id})
 		cur = next
 	}
