@@ -1226,7 +1226,13 @@ function renderGitHubLink(card, link, idx, total) {
         h(
           'div',
           { class: 'alert-body' },
-          h('div', { class: 'alert-title' }, total > 1 ? `${label} updated since your last look` : 'Updated since your last review'),
+          h(
+            'div',
+            { class: 'alert-title' },
+            total > 1
+              ? `${label} updated since your last look`
+              : (isLinkMine(link) ? `New activity on your ${isPR ? 'pull request' : 'issue'}` : 'Updated since your last review'),
+          ),
           h('div', { class: 'alert-detail' }, link.updateSummary || 'New activity'),
           actions,
         ),

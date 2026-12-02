@@ -326,20 +326,32 @@ func Evaluate(in Input) Result {
 		newComments = max(0, (live.Comments+live.ReviewComments)-(ack.Comments+ack.ReviewComments))
 	}
 
+	ready := live.State == StateOpen && live.ReviewDecision == ReviewApproved && live.CI == CISuccess && in.UnresolvedThreads <= 0
+
 	ciChanged := settledCI(live.CI) && live.CI != ack.CI
+	// On your own PR a passing CI needs no action from you (reviewers are
+	// next), so it only advances the baseline quietly. A failing CI still
+	// raises an alert, and that alert clears once CI passes again.
+	ownCIPassed := in.Own && live.CI == CISuccess
+	ownCIReady := false
+	if ciChanged && ownCIPassed {
+		ciChanged = false
+		ack.CI = live.CI
+		ownCIReady = ready
+	}
 	reviewChanged := live.ReviewDecision != ack.ReviewDecision
 	ownApprovedReady := false
 	if reviewChanged && in.HasActorData && in.OwnReviewOnly {
 		reviewChanged = false
 		ack.ReviewDecision = live.ReviewDecision
-		if live.State == StateOpen && live.ReviewDecision == ReviewApproved && live.CI == CISuccess && in.UnresolvedThreads <= 0 {
+		if ready {
 			ownApprovedReady = true
 		}
 	}
 
 	if newCommits == 0 && newComments == 0 && !stateChanged && !ciChanged && !reviewChanged {
 		res := Result{Track: Tracking{Ack: ack, Prev: nextPrev}}
-		if ownApprovedReady && in.AutoMove && in.ColumnRole != RoleReady && in.ColumnRole != RoleDone {
+		if (ownApprovedReady || ownCIReady) && in.AutoMove && in.ColumnRole != RoleReady && in.ColumnRole != RoleDone {
 			res.MoveToRole = RoleReady
 		}
 		return res
@@ -416,6 +428,8 @@ func Evaluate(in Input) Result {
 	}
 	summary := strings.Join(parts, ", ")
 
+	// A passing CI on your own PR is only news when it makes the PR ready.
+	ciMaterial := settledCI(live.CI) && live.CI != prev.CI && (!ownCIPassed || ready)
 	var material bool
 	if in.HasActorData {
 		commitMaterial := !in.Own && (live.HeadSHA != prev.HeadSHA || live.Commits != prev.Commits)
@@ -425,7 +439,7 @@ func Evaluate(in Input) Result {
 			otherActivityMaterial ||
 			live.State != prev.State ||
 			reviewMaterial ||
-			(settledCI(live.CI) && live.CI != prev.CI)
+			ciMaterial
 	} else {
 		material = live.HeadSHA != prev.HeadSHA ||
 			live.Commits != prev.Commits ||
@@ -433,7 +447,7 @@ func Evaluate(in Input) Result {
 			live.ReviewComments != prev.ReviewComments ||
 			live.State != prev.State ||
 			live.ReviewDecision != prev.ReviewDecision ||
-			(settledCI(live.CI) && live.CI != prev.CI)
+			ciMaterial
 	}
 	newCycle := material || !in.Track.HasUnread
 

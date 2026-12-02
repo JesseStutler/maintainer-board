@@ -829,6 +829,63 @@ func TestOwnPRCommenterSummary(t *testing.T) {
 	}
 }
 
+func TestOwnPRPassingCIIsQuietButFailureAlerts(t *testing.T) {
+	base := openPR()
+	base.CI = CIPending
+	track := Ack(base)
+	role := RoleWaiting
+	poll := func(live Snapshot, otherReplies int, otherAt string) Result {
+		t.Helper()
+		res := Evaluate(Input{
+			Live: live, Track: track, AutoMove: true, ColumnRole: role,
+			Kind: KindPR, Own: true, HasActorData: true,
+			OtherReplies: otherReplies, LatestOtherActivityAt: otherAt,
+		})
+		track = res.Track
+		if res.MoveToRole != "" {
+			role = res.MoveToRole
+		}
+		return res
+	}
+
+	// The baseline was recorded while CI was running; a green result needs
+	// no action from the author.
+	passed := base
+	passed.CI = CISuccess
+	res := poll(passed, 0, "")
+	if res.Track.HasUnread || res.NewCycle || role != RoleWaiting || res.Track.Ack.CI != CISuccess {
+		t.Fatalf("own CI pass: role %q result %+v", role, res)
+	}
+
+	// A failure is actionable, and the alert clears once CI is green again.
+	failed := base
+	failed.CI = CIFailure
+	res = poll(failed, 0, "")
+	if !res.Track.HasUnread || res.Track.Summary != "CI failed" || role != RoleUpdates {
+		t.Fatalf("own CI failure: role %q result %+v", role, res)
+	}
+	res = poll(passed, 0, "")
+	if res.Track.HasUnread || res.NewCycle || res.MoveToRole != "" {
+		t.Fatalf("own CI recovery: role %q result %+v", role, res)
+	}
+
+	// Approved while CI is failing stays in Updates; the green result is what
+	// makes the PR ready.
+	poll(failed, 0, "")
+	approved := failed
+	approved.ReviewDecision = ReviewApproved
+	approved.Comments++
+	res = poll(approved, 1, "2026-11-20T12:00:00Z")
+	if !res.Track.HasUnread || role != RoleUpdates {
+		t.Fatalf("approved with failing CI: role %q result %+v", role, res)
+	}
+	approved.CI = CISuccess
+	res = poll(approved, 1, "2026-11-20T12:00:00Z")
+	if role != RoleReady {
+		t.Fatalf("approved with green CI: role %q result %+v", role, res)
+	}
+}
+
 func TestIssueUpdates(t *testing.T) {
 	issue := Snapshot{State: StateOpen, CI: CIUnknown, Comments: 4, UpdatedAt: "t0"}
 	tr := newTracker(t, RoleWaiting)
