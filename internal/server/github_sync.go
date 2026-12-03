@@ -279,17 +279,26 @@ func (s *Server) applyGitHubItem(ctx context.Context, cardID string, item *githu
 		if !own && github.After(l.MyReviewedAt, baselineAt) {
 			baselineAt = l.MyReviewedAt
 		}
+		// On a PR, an approval (/lgtm, /approve or an approving review) is
+		// reported as such and is not feedback waiting for a reply.
+		feedback := item.OtherActivities
+		if item.Kind == github.KindPR {
+			feedback = github.FeedbackActivities(item.OtherActivities)
+		}
 		var authorReplies, otherReplies int
-		var otherReplyAuthors []string
+		var otherReplyAuthors, otherApprovals []string
 		var ownReviewOnly, myReviewSubmitted bool
 		if item.HasActorData && !first {
-			authorReplies, otherReplies = github.CountNewActivities(item.OtherActivities, item.Author, baselineAt, own)
+			authorReplies, otherReplies = github.CountNewActivities(feedback, item.Author, baselineAt, own)
 			if item.Kind == github.KindIssue && authorReplies+otherReplies > 0 {
-				otherReplyAuthors = github.NewOtherAuthors(item.OtherActivities, item.Author, baselineAt, true)
+				otherReplyAuthors = github.NewOtherAuthors(feedback, item.Author, baselineAt, true)
 			} else if otherReplies > 0 {
-				otherReplyAuthors = github.NewOtherAuthors(item.OtherActivities, item.Author, baselineAt, own)
+				otherReplyAuthors = github.NewOtherAuthors(feedback, item.Author, baselineAt, own)
 			}
-			ownReviewOnly = !own && item.MyReview.State != "" && github.After(item.MyReview.At, baselineAt) && authorReplies == 0 && otherReplies == 0
+			if item.Kind == github.KindPR {
+				otherApprovals = github.ApprovalNotes(item.OtherActivities, item.Author, baselineAt, own)
+			}
+			ownReviewOnly = !own && item.MyReview.State != "" && github.After(item.MyReview.At, baselineAt) && authorReplies == 0 && otherReplies == 0 && len(otherApprovals) == 0
 			lastCommit := item.LastCommitAt
 			if item.Kind == github.KindIssue {
 				lastCommit = ""
@@ -315,9 +324,9 @@ func (s *Server) applyGitHubItem(ctx context.Context, cardID string, item *githu
 		if !github.IsTerminal(snap.State) && item.HasActorData {
 			switch {
 			case own:
-				_, pendingCount := github.CountNewActivities(item.OtherActivities, item.Author, item.LastOwnActivityAt, true)
+				_, pendingCount := github.CountNewActivities(feedback, item.Author, item.LastOwnActivityAt, true)
 				if pendingCount > 0 {
-					pendingAuthors := github.NewOtherAuthors(item.OtherActivities, item.Author, item.LastOwnActivityAt, true)
+					pendingAuthors := github.NewOtherAuthors(feedback, item.Author, item.LastOwnActivityAt, true)
 					pendingFeedback = github.FormatCommenters(pendingAuthors, pendingCount, item.Kind)
 				}
 			case item.Kind == github.KindIssue && review.State != "" && review.Stale:
@@ -342,6 +351,7 @@ func (s *Server) applyGitHubItem(ctx context.Context, cardID string, item *githu
 			AuthorReplies:         authorReplies,
 			OtherReplies:          otherReplies,
 			OtherReplyAuthors:     otherReplyAuthors,
+			OtherApprovals:        otherApprovals,
 			OwnReviewOnly:         ownReviewOnly,
 			MyReviewSubmitted:     myReviewSubmitted,
 			MyReviewState:         review.State,

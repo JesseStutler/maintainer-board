@@ -160,6 +160,37 @@ func TestLastOtherActivitySkipsMeAndBots(t *testing.T) {
 	}
 }
 
+func TestApprovalsAreSeparatedFromFeedback(t *testing.T) {
+	const me = "JesseStutler"
+	const since = "2026-12-02T00:00:00Z"
+	reviews := []ghReview{
+		review("carol", "APPROVED", "2026-12-02T10:00:00Z", "abc", ""),
+		review("erin", "CHANGES_REQUESTED", "2026-12-02T10:30:00Z", "abc", "/lgtm"),
+	}
+	comments := []ghComment{
+		comment("devzizu", "2026-12-02T13:36:22Z", "/approve\r\n/lgtm\r\n\r\nThanks @JesseStutler!"),
+		comment("bob", "2026-12-02T11:00:00Z", "/lgtm"),
+		comment("dave", "2026-12-02T12:00:00Z", "/lgtm cancel"),
+		comment("frank", "2026-12-02T12:30:00Z", "please also cover the /lgtm path"),
+		comment("old", "2026-12-01T00:00:00Z", "/lgtm"),
+	}
+	acts := otherActivities(me, reviews, comments, nil)
+
+	var feedback []string
+	for _, a := range FeedbackActivities(acts) {
+		feedback = append(feedback, a.Author)
+	}
+	if want := []string{"erin", "dave", "frank"}; !reflect.DeepEqual(feedback, want) {
+		t.Fatalf("feedback authors = %v, want %v", feedback, want)
+	}
+
+	got := ApprovalNotes(acts, me, since, true)
+	want := []string{"@devzizu gave /lgtm /approve", "@bob gave /lgtm", "@carol approved"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ApprovalNotes = %v, want %v", got, want)
+	}
+}
+
 func TestEvaluateReview(t *testing.T) {
 	const (
 		reviewed = "2026-11-17T06:00:00Z"

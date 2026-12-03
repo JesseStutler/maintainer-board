@@ -829,6 +829,31 @@ func TestOwnPRCommenterSummary(t *testing.T) {
 	}
 }
 
+func TestApprovalsFromOthersAreReportedAsApprovals(t *testing.T) {
+	base := openPR()
+	live := base
+	live.Comments += 2
+	res := Evaluate(Input{
+		Live:                  live,
+		Track:                 Ack(base),
+		AutoMove:              true,
+		ColumnRole:            RoleWaiting,
+		Kind:                  KindPR,
+		Own:                   true,
+		HasActorData:          true,
+		OtherReplies:          1,
+		OtherReplyAuthors:     []string{"alice"},
+		OtherApprovals:        []string{"@devzizu gave /lgtm /approve"},
+		LatestOtherActivityAt: "2026-12-02T13:36:22Z",
+	})
+	if want := "@alice commented, @devzizu gave /lgtm /approve"; res.Track.Summary != want {
+		t.Fatalf("summary = %q, want %q", res.Track.Summary, want)
+	}
+	if !res.Track.HasUnread || res.Track.Unread != 2 || res.MoveToRole != RoleUpdates {
+		t.Fatalf("result = %+v", res)
+	}
+}
+
 func TestOwnPRPassingCIIsQuietButFailureAlerts(t *testing.T) {
 	base := openPR()
 	base.CI = CIPending

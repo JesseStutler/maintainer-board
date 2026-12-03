@@ -58,6 +58,10 @@ type Activity struct {
 	Author string
 	At     string
 	Kind   string
+	// Approval is set when the activity only signals approval and needs no
+	// reply: "approved" for an approving review, or the Prow commands it
+	// carries ("/lgtm", "/approve", "/lgtm /approve").
+	Approval string
 }
 
 type ghCommit struct {
@@ -136,6 +140,32 @@ func prowEvents(body string) []string {
 		}
 	}
 	return out
+}
+
+// prowApproval returns the Prow approval commands in a comment body as
+// "/lgtm", "/approve" or "/lgtm /approve". It returns "" when the body has no
+// such command or cancels one, since a cancellation is feedback to act on.
+func prowApproval(body string) string {
+	lgtm, approve := false, false
+	for _, ev := range prowEvents(body) {
+		switch ev {
+		case evLGTM:
+			lgtm = true
+		case evApprove:
+			approve = true
+		default:
+			return ""
+		}
+	}
+	switch {
+	case lgtm && approve:
+		return "/lgtm /approve"
+	case lgtm:
+		return "/lgtm"
+	case approve:
+		return "/approve"
+	}
+	return ""
 }
 
 type reviewEvent struct {
@@ -281,7 +311,15 @@ func otherActivities(user string, reviews []ghReview, comments []ghComment, revi
 			continue
 		}
 		if _, ok := parseTime(rv.SubmittedAt); ok {
-			out = append(out, Activity{Author: rv.Author.Login, At: rv.SubmittedAt, Kind: "review"})
+			approval := ""
+			switch state {
+			case ReviewApproved:
+				approval = "approved"
+			case ReviewChangesRequested:
+			default:
+				approval = prowApproval(rv.Body)
+			}
+			out = append(out, Activity{Author: rv.Author.Login, At: rv.SubmittedAt, Kind: "review", Approval: approval})
 		}
 	}
 	for _, cm := range comments {
@@ -289,7 +327,7 @@ func otherActivities(user string, reviews []ghReview, comments []ghComment, revi
 			continue
 		}
 		if _, ok := parseTime(cm.CreatedAt); ok {
-			out = append(out, Activity{Author: cm.Author.Login, At: cm.CreatedAt, Kind: "comment"})
+			out = append(out, Activity{Author: cm.Author.Login, At: cm.CreatedAt, Kind: "comment", Approval: prowApproval(cm.Body)})
 		}
 	}
 	for _, rc := range reviewComments {
@@ -298,6 +336,54 @@ func otherActivities(user string, reviews []ghReview, comments []ghComment, revi
 		}
 		if _, ok := parseTime(rc.CreatedAt); ok {
 			out = append(out, Activity{Author: rc.User.Login, At: rc.CreatedAt, Kind: "review_comment"})
+		}
+	}
+	return out
+}
+
+// FeedbackActivities returns the activities that may need a reply, leaving
+// out the ones that only signal approval.
+func FeedbackActivities(activities []Activity) []Activity {
+	var out []Activity
+	for _, a := range activities {
+		if a.Approval == "" {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// ApprovalNotes describes the approvals given strictly after since, one entry
+// per person ordered from most recent to oldest: "@alice approved" for an
+// approving review, otherwise the Prow commands such as "@bob gave /lgtm".
+// The item author is skipped when !own.
+func ApprovalNotes(activities []Activity, itemAuthor, since string, own bool) []string {
+	var approvals []Activity
+	for _, a := range activities {
+		if a.Approval != "" {
+			approvals = append(approvals, a)
+		}
+	}
+	var out []string
+	for _, login := range NewOtherAuthors(approvals, itemAuthor, since, own) {
+		approved, lgtm, approve := false, false, false
+		for _, a := range approvals {
+			if !sameUser(a.Author, login) || !After(a.At, since) {
+				continue
+			}
+			approved = approved || a.Approval == "approved"
+			lgtm = lgtm || strings.Contains(a.Approval, "/lgtm")
+			approve = approve || strings.Contains(a.Approval, "/approve")
+		}
+		switch {
+		case approved:
+			out = append(out, "@"+login+" approved")
+		case lgtm && approve:
+			out = append(out, "@"+login+" gave /lgtm /approve")
+		case lgtm:
+			out = append(out, "@"+login+" gave /lgtm")
+		default:
+			out = append(out, "@"+login+" gave /approve")
 		}
 	}
 	return out

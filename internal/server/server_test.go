@@ -2537,6 +2537,20 @@ func TestOwnPRPendingFeedbackAndReaddIgnoredSession(t *testing.T) {
 		t.Fatalf("ghPendingFeedback after own push = %q, want empty", got)
 	}
 
+	// A reviewer's /lgtm is reported as an approval, not as feedback that is
+	// waiting for a reply.
+	hn.gh.updateItem("volcano-sh/volcano#6291", func(it *github.Item) {
+		it.OtherActivities = append(it.OtherActivities, github.Activity{Author: "devzizu", At: "2026-11-23T09:00:00Z", Kind: "comment", Approval: "/lgtm /approve"})
+		it.LastOtherActivityAt = "2026-11-23T09:00:00Z"
+		it.Snapshot.Comments = 3
+		it.Snapshot.UpdatedAt = "2026-11-23T09:00:00Z"
+	})
+	hn.must(200, "POST", "/api/cards/"+id+"/sync-github", nil)
+	c = hn.card(id)
+	if c.UpdateSummary != "@devzizu gave /lgtm /approve" || c.GHPendingFeedback != "" {
+		t.Fatalf("after /lgtm: summary %q pending %q", c.UpdateSummary, c.GHPendingFeedback)
+	}
+
 	// Re-adding a session that still exists in AO after its board card was
 	// deleted un-ignores it and recreates the card without calling ao.Import.
 	hn.ao.set(func() {

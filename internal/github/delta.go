@@ -82,6 +82,10 @@ type Input struct {
 	// OtherReplyAuthors lists the distinct logins behind OtherReplies, ordered
 	// from most recent activity to oldest.
 	OtherReplyAuthors []string
+	// OtherApprovals describes approvals other people gave on a PR strictly
+	// after the acknowledged baseline, one entry per person (for example
+	// "@alice gave /lgtm"). They are not counted in OtherReplies.
+	OtherApprovals []string
 	// OwnReviewOnly is true when the current user submitted a review on
 	// someone else's PR after the baseline and no other person acted after.
 	OwnReviewOnly bool
@@ -316,7 +320,7 @@ func Evaluate(in Input) Result {
 	if in.HasActorData {
 		newAuthorReplies = max(0, in.AuthorReplies)
 		newOtherReplies = max(0, in.OtherReplies)
-		newComments = newAuthorReplies + newOtherReplies
+		newComments = newAuthorReplies + newOtherReplies + len(in.OtherApprovals)
 		if newComments == 0 {
 			// Quietly advance comment counts over the user's own or bot comments.
 			ack.Comments = live.Comments
@@ -400,6 +404,7 @@ func Evaluate(in Input) Result {
 		} else if newOtherReplies > 0 {
 			parts = append(parts, FormatCommenters(in.OtherReplyAuthors, newOtherReplies, in.Kind))
 		}
+		parts = append(parts, in.OtherApprovals...)
 	} else if newComments > 0 {
 		parts = append(parts, plural(newComments, "comment"))
 	}
