@@ -771,6 +771,52 @@ func TestCreateCard(t *testing.T) {
 	}
 }
 
+func TestLinkedGitHubItemsAreGivenToTheAgent(t *testing.T) {
+	hn := newHarness(t)
+	hn.gh.items["volcano-sh/volcano#6156"] = &github.Item{
+		Repo: "volcano-sh/volcano", Number: 6156, Kind: github.KindPR,
+		Title: "honor reclaimable false", URL: "https://github.com/volcano-sh/volcano/pull/6156",
+		Snapshot: github.Snapshot{State: github.StateOpen},
+	}
+	const linked = "\n\nGitHub items linked to this session on Maintainer Board:" +
+		"\n- Pull request volcano-sh/volcano#6156: honor reclaimable false (https://github.com/volcano-sh/volcano/pull/6156)"
+	lastPrompt := func() string { return hn.ao.spawned[len(hn.ao.spawned)-1].Prompt }
+
+	// The initial prompt carries the linked PR, which the agent cannot see otherwise.
+	hn.must(201, "POST", "/api/cards", map[string]any{
+		"githubRef": "#6156", "agent": map[string]any{"harness": "copilot", "prompt": "review this PR"},
+	})
+	if got := lastPrompt(); got != "review this PR"+linked {
+		t.Fatalf("spawn prompt = %q", got)
+	}
+
+	// A prompt that already names the PR is left alone.
+	hn.must(201, "POST", "/api/cards", map[string]any{
+		"githubRef": "#6156", "agent": map[string]any{"harness": "copilot", "prompt": "review #6156"},
+	})
+	if got := lastPrompt(); got != "review #6156" {
+		t.Fatalf("spawn prompt = %q", got)
+	}
+
+	// Without an initial prompt, the first message carries it instead; later
+	// messages do not repeat it.
+	out := hn.must(201, "POST", "/api/cards", map[string]any{
+		"githubRef": "#6156", "agent": map[string]any{"harness": "copilot"},
+	})
+	id := out["card"].(map[string]any)["aoSessionId"].(string)
+	if got := lastPrompt(); got != "" {
+		t.Fatalf("spawn prompt = %q, want empty", got)
+	}
+	hn.ao.conversations[id] = &ao.Conversation{SessionID: id}
+	hn.must(202, "POST", "/api/sessions/"+id+"/messages", map[string]any{"text": "review this PR", "clientMessageId": "c1"})
+	hn.ao.conversations[id].Messages = []ao.Message{{ID: "m1", Role: "user", Text: "review this PR"}}
+	hn.must(202, "POST", "/api/sessions/"+id+"/messages", map[string]any{"text": "anything else?", "clientMessageId": "c2"})
+	want := []string{id + "|review this PR" + linked + "|c1", id + "|anything else?|c2"}
+	if got := hn.ao.sent; !reflect.DeepEqual(got, want) {
+		t.Fatalf("sent = %q, want %q", got, want)
+	}
+}
+
 func TestCreateCardWithAgentSession(t *testing.T) {
 	hn := newHarness(t)
 	out := hn.must(201, "POST", "/api/cards", map[string]any{

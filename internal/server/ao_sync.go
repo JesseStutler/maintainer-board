@@ -421,6 +421,49 @@ func (s *Server) refreshAutoSummary(ctx context.Context, card *db.Card, sess ao.
 	return err == nil && updated
 }
 
+// withGitHubContext appends the card's linked pull requests and issues to a
+// message for the agent, leaving out the ones text already mentions. The link
+// between a card and GitHub lives only on the board, so without it the agent
+// cannot tell which item a request like "review this PR" refers to.
+func withGitHubContext(c *db.Card, text, defaultRepo string) string {
+	links := c.GHLinks
+	if len(links) == 0 && c.GHRepo != "" && c.GHNumber > 0 {
+		links = []db.CardLink{db.LinkFromCard(c)}
+	}
+	mentioned := map[string]bool{}
+	for _, ref := range github.FindRefs(text, defaultRepo) {
+		mentioned[strings.ToLower(ref.String())] = true
+	}
+	var b strings.Builder
+	for _, l := range links {
+		if l.Repo == "" || l.Number <= 0 || mentioned[strings.ToLower(fmt.Sprintf("%s#%d", l.Repo, l.Number))] {
+			continue
+		}
+		// GitHub redirects between /issues/N and /pull/N, so the issue path is
+		// a safe fallback for a link that has not been synced yet.
+		label, path := "Pull request or issue", "issues"
+		switch l.Kind {
+		case github.KindPR:
+			label, path = "Pull request", "pull"
+		case github.KindIssue:
+			label = "Issue"
+		}
+		url := l.URL
+		if url == "" {
+			url = fmt.Sprintf("https://github.com/%s/%s/%d", l.Repo, path, l.Number)
+		}
+		fmt.Fprintf(&b, "\n- %s %s#%d", label, l.Repo, l.Number)
+		if l.Title != "" {
+			b.WriteString(": " + l.Title)
+		}
+		b.WriteString(" (" + url + ")")
+	}
+	if b.Len() == 0 {
+		return text
+	}
+	return text + "\n\nGitHub items linked to this session on Maintainer Board:" + b.String()
+}
+
 // startSession spawns a new AO worker session for a card and links it.
 func (s *Server) startSession(ctx context.Context, cardID string, req agentRequest) (*db.Card, error) {
 	s.aoSyncMu.Lock()
@@ -462,6 +505,10 @@ func (s *Server) startSession(ctx context.Context, cardID string, req agentReque
 	if approvalMode == "" {
 		approvalMode = s.approvalMode(ctx)
 	}
+	prompt := strings.TrimSpace(req.Prompt)
+	if prompt != "" {
+		prompt = withGitHubContext(card, prompt, s.defaultRepo(ctx))
+	}
 	spawnCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	sess, err := s.ao.Spawn(spawnCtx, ao.SpawnRequest{
@@ -471,7 +518,7 @@ func (s *Server) startSession(ctx context.Context, cardID string, req agentReque
 		Kind:                "worker",
 		DisplayName:         truncateRunes(card.Title, 100),
 		DisplayNameExplicit: true,
-		Prompt:              strings.TrimSpace(req.Prompt),
+		Prompt:              prompt,
 		Model:               req.Model,
 		Effort:              req.Effort,
 		ApprovalMode:        approvalMode,
@@ -630,7 +677,16 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
-	res, err := s.ao.SendMessage(ctx, r.PathValue("id"), req.Text, req.ClientMessageID)
+	id := r.PathValue("id")
+	text := req.Text
+	// A session started without an initial prompt learns about the linked
+	// items from its first message instead.
+	if card, err := s.store.CardBySession(ctx, id); err == nil && card != nil && (len(card.GHLinks) > 0 || card.GHNumber > 0) {
+		if conv, err := s.ao.Conversation(ctx, id, ao.ConversationQuery{Limit: 1}); err == nil && conv != nil && len(conv.Messages) == 0 && len(conv.QueuedMessages) == 0 {
+			text = withGitHubContext(card, text, s.defaultRepo(ctx))
+		}
+	}
+	res, err := s.ao.SendMessage(ctx, id, text, req.ClientMessageID)
 	if err != nil {
 		s.writeAOError(w, err)
 		return
